@@ -23,7 +23,10 @@
 
 LIBRARY VkLayer_screenshot
 EXPORTS
+vkNegotiateLoaderLayerInterfaceVersion
 vkGetInstanceProcAddr
 vkGetDeviceProcAddr
 vkEnumerateInstanceLayerProperties
 vkEnumerateInstanceExtensionProperties
+vkEnumerateDeviceLayerProperties
+vkEnumerateDeviceExtensionProperties
