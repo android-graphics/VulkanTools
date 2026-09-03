@@ -1,7 +1,4 @@
-
-/* Copyright (c) 2015-2026 Valve Corporation
- * Copyright (c) 2015-2026 LunarG, Inc.
- * Copyright (c) 2015-2017, 2019, 2021 Google Inc.
+/* Copyright (C) 2026 Google Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,13 +11,12 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
- *
  */
 
-/*
- * This file is generated from the Khronos Vulkan XML API Registry.
- */
+#include "cputiming.h"
 
-#pragma once
-
-// Empty implementation for CPUTiming
+// The layer singleton lives in its own translation unit so that unit tests can compile
+// cputiming.cpp without it and manage the active instance via layer_test::ResetLayer.
+namespace {
+CpuTiming g_layer;
+}  // namespace

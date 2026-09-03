@@ -20,11 +20,12 @@
 from base_generator import BaseGenerator
 from vulkan_object import Command
 
-# These commands are manually implemented in cputiming_handwritten_functions.h
-# or cputiming_handwritten_dispatch.cpp
+# These commands are handled by LayerBase virtual overrides (or resolved by the loader)
 MANUALLY_IMPLEMENTED_COMMANDS = [
     'vkCreateInstance',
+    'vkDestroyInstance',
     'vkCreateDevice',
+    'vkDestroyDevice',
     'vkEnumerateInstanceExtensionProperties',
     'vkEnumerateInstanceLayerProperties',
     'vkEnumerateInstanceVersion',
@@ -32,6 +33,8 @@ MANUALLY_IMPLEMENTED_COMMANDS = [
     'vkEnumerateDeviceExtensionProperties',
     'vkGetInstanceProcAddr',
     'vkGetDeviceProcAddr',
+    'vkGetPhysicalDeviceToolPropertiesEXT',
+    'vkGetPhysicalDeviceToolProperties',
 ]
 
 class PlatformGuardHelper():
@@ -55,7 +58,6 @@ def command_param_declaration_text(command : Command):
 # Comma separate the names of the parameters. ex) foo, bar, baz
 def command_param_usage_text(command : Command):
     return ', '.join(p.name for p in command.params)
-
 
 # Returns the category for the command based on its first parameter type
 def get_command_category(command: Command):
@@ -87,8 +89,6 @@ class CpuTimingGenerator(BaseGenerator):
         self.generate_copyright()
         if self.filename == 'cputiming_dispatch.h':
             self.generate_dispatch_codegen()
-        elif self.filename == 'cputiming_implementation.h':
-            self.generate_implementation()
 
 
     def generate_copyright(self):
@@ -118,11 +118,14 @@ class CpuTimingGenerator(BaseGenerator):
 
     def generate_dispatch_codegen(self):
 
-        self.write('#include "cputiming_handwritten_functions.h"')
-        self.write('\n#include "timer.h"')
-        self.write('\n#include "cputiming.h"')
+        self.write('#include "common/dispatch_downstream.h"\n')
+        self.write('#include "timer.h"\n')
+        self.write('#include <cstring>\n')
 
         self.write('''
+            // The intercepts are named after the Vulkan commands. They live in a namespace so that they
+            // do not collide with the Vulkan loader exports when linked into the same binary (e.g. tests).
+            namespace cputiming {
 
             // Autogen instance functions
             ''')
@@ -136,49 +139,8 @@ class CpuTimingGenerator(BaseGenerator):
             self.write('{')
             self.write(f'Timer timer({get_command_category(command)}, "{command.name}");')
 
-            if command.name == 'vkGetPhysicalDeviceToolPropertiesEXT':
-                self.write('''
-                    static const VkPhysicalDeviceToolPropertiesEXT cputiming_layer_tool_props = {
-                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TOOL_PROPERTIES_EXT,
-                        nullptr,
-                        "CPUTiming",
-                        "1",
-                        VK_TOOL_PURPOSE_PROFILING_BIT_EXT | VK_TOOL_PURPOSE_TRACING_BIT_EXT,
-                        "The CPUTiming utility layer measures the timing of API calls.",
-                        "CPUTiming"};
-
-                    auto original_pToolProperties = pToolProperties;
-                    if (pToolProperties != nullptr) {
-                        *pToolProperties = cputiming_layer_tool_props;
-                        pToolProperties = ((*pToolCount > 1) ? &pToolProperties[1] : nullptr);
-                        (*pToolCount)--;
-                    }''')
-            if command.name == 'vkDestroyInstance':
-                self.write('auto dispatch_key = get_dispatch_key(instance);')
-
-            return_str = f'{command.returnType} result = ' if command.returnType != 'void' else ''
-            self.write(f'{return_str}instance_dispatch_table({command.params[0].name})->{command.name[2:]}({command_param_usage_text(command)});')
-
-            if command.name == 'vkEnumeratePhysicalDevices':
-                self.write('''
-                    if ((result == VK_SUCCESS || result == VK_INCOMPLETE) && pPhysicalDeviceCount != nullptr && pPhysicalDevices != nullptr) {
-                        for (uint32_t i = 0; i < *pPhysicalDeviceCount; i++) {
-                            CpuTiming::Get().SetVkInstance(pPhysicalDevices[i], instance);
-                        }
-                    }''')
-
-            if command.name == 'vkDestroyInstance':
-                self.write('destroy_instance_dispatch_table(dispatch_key);')
-
-            if command.name == 'vkGetPhysicalDeviceToolPropertiesEXT':
-                self.write('if (original_pToolProperties != nullptr) {')
-                self.write('    pToolProperties = original_pToolProperties;')
-                self.write('}\n')
-                self.write('(*pToolCount)++;')
-
-
-            if command.returnType != 'void':
-                self.write('return result;')
+            return_str = 'return ' if command.returnType != 'void' else ''
+            self.write(f'{return_str}layersvt::DispatchDownstream<&VkuInstanceDispatchTable::{command.name[2:]}>({command_param_usage_text(command)});')
             self.write('}')
         protect.add_guard(self, None)
 
@@ -195,40 +157,32 @@ class CpuTimingGenerator(BaseGenerator):
 
             self.write(f'Timer timer({get_command_category(command)}, "{command.name}");')
 
-            return_str = f'{command.returnType} result = ' if command.returnType != 'void' else ''
-            self.write(f'{return_str}device_dispatch_table({command.params[0].name})->{command.name[2:]}({command_param_usage_text(command)});')
-
-            if command.name == 'vkDestroyDevice':
-                self.write('destroy_device_dispatch_table(get_dispatch_key(device));')
-
-            if command.returnType != 'void':
-                self.write('return result;')
+            return_str = 'return ' if command.returnType != 'void' else ''
+            self.write(f'{return_str}layersvt::DispatchDownstream<&VkuDeviceDispatchTable::{command.name[2:]}>({command_param_usage_text(command)});')
             self.write('}')
         protect.add_guard(self, None)
 
-        self.write('VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cputiming_known_instance_functions(VkInstance instance, const char* pName)')
+        # LayerBase::GetInstanceProcAddr centrally gates non-global hooks on downstream support.
+        self.write('\nVKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cputiming_known_instance_functions(const char* pName)')
         self.write('{\n')
-        for command in self.vk.commands.values():
-            if command.name in ['vkEnumerateDeviceExtensionProperties', 'vkEnumerateInstanceVersion'] or (command.device and 'VK_EXT_debug_utils' not in command.extensions):
-                continue
+        for command in [x for x in self.vk.commands.values() if x.instance and x.name not in MANUALLY_IMPLEMENTED_COMMANDS]:
             protect.add_guard(self, command.protect)
             self.write(f'if(strcmp(pName, "{command.name}") == 0)')
             self.write(f'return reinterpret_cast<PFN_vkVoidFunction>({command.name});')
         protect.add_guard(self, None)
         self.write('\n    return nullptr;')
-        self.write('}')
+        self.write('}\n')
 
-        self.write('VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cputiming_known_device_functions(VkDevice device, const char* pName)')
+        # LayerBase::GetInstanceProcAddr and LayerBase::GetDeviceProcAddr centrally gate device
+        # hooks on downstream support.
+        self.write('VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cputiming_known_device_functions(const char* pName)')
         self.write('{\n')
-        for command in [x for x in self.vk.commands.values() if x.device ]:
+        for command in [x for x in self.vk.commands.values() if x.device and x.name not in MANUALLY_IMPLEMENTED_COMMANDS]:
             protect.add_guard(self, command.protect)
-            self.write(f'if(strcmp(pName, "{command.name}") == 0 && (!device || device_dispatch_table(device)->{command.name[2:]}))')
+            self.write(f'if(strcmp(pName, "{command.name}") == 0)')
             self.write(f'return reinterpret_cast<PFN_vkVoidFunction>({command.name});')
         protect.add_guard(self, None)
 
         self.write('\n    return nullptr;')
         self.write('}')
-
-    def generate_implementation(self):
-        self.write('#pragma once\n')
-        self.write('// Empty implementation for CPUTiming\n')
+        self.write('\n}  // namespace cputiming')
