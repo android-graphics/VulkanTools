@@ -1,0 +1,40 @@
+{
+    "file_format_version" : "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_GOOGLE_LimitExtensions",
+        "type": "GLOBAL",
+        "library_path": "@JSON_LIBRARY_PATH@",
+        "api_version": "@JSON_VERSION@",
+        "implementation_version": "1",
+        "description": "Google Vulkan LimitExtensions Layer",
+        "introduction": "The LimitExtensions layer restricts exposed Vulkan extensions and apiVersion to a configured Vulkan level.",
+        "platforms": [ "LINUX", "ANDROID" ],
+        "instance_extensions": [
+             {
+                 "name": "VK_EXT_layer_settings",
+                 "spec_version": "2"
+             }
+        ],
+        "device_extensions": [],
+        "features": {
+            "settings": [
+                {
+                    "key": "version",
+                    "env": "VK_LIMITEXTENSIONS_VERSION",
+                    "label": "Target Vulkan Version",
+                    "description": "Limits exposed physical device apiVersion and extensions promoted above this Vulkan version (for example, \"1.3\", \"1.1\", \"0x00403000\", or \"none\" to disable the version limit).",
+                    "type": "STRING",
+                    "default": "1.3"
+                },
+                {
+                    "key": "disable_extensions",
+                    "env": "VK_LIMITEXTENSIONS_DISABLE_EXTENSIONS",
+                    "label": "Disable Extensions",
+                    "description": "Comma, colon, semicolon, or whitespace-separated list of Vulkan extension names to disable regardless of the target Vulkan version.",
+                    "type": "STRING",
+                    "default": ""
+                }
+            ]
+        }
+    }
+}

@@ -251,11 +251,27 @@ if(BUILD_DEVICEMEMORYREPORT)
     endif()
 endif()
 
+if(BUILD_LIMITEXTENSIONS)
+    add_library(VkLayer_LimitExtensions MODULE
+        limit_extensions/limit_extensions.cpp
+        limit_extensions/limit_extensions.h
+        limit_extensions/limit_extensions_instance.cpp
+        $<TARGET_OBJECTS:layersvt_entrypoints>
+    )
+    set_target_properties(VkLayer_LimitExtensions PROPERTIES FOLDER "layers/limit_extensions")
+    target_include_directories(VkLayer_LimitExtensions PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/limit_extensions
+        ${CMAKE_CURRENT_BINARY_DIR}
+    )
+    target_link_libraries(VkLayer_LimitExtensions PRIVATE layersvt_common)
+endif()
+
 if (BUILD_TESTS AND NOT RUN_ON_GITHUB)
     add_subdirectory(test)
 endif()
 
-list(APPEND TOOL_LAYERS "VkLayer_api_dump" "VkLayer_screenshot" "VkLayer_monitor" "VkLayer_CPUTiming" "VkLayer_DebugMarker" "VkLayer_DeviceMemoryReport")
+list(APPEND TOOL_LAYERS "VkLayer_api_dump" "VkLayer_screenshot" "VkLayer_monitor" "VkLayer_CPUTiming" "VkLayer_DebugMarker" "VkLayer_DeviceMemoryReport" "VkLayer_LimitExtensions")
 foreach(layer ${TOOL_LAYERS})
     if (NOT TARGET "${layer}")
         continue()
@@ -269,6 +285,8 @@ foreach(layer ${TOOL_LAYERS})
         set(layer_dir "screenshot/")
     elseif(layer STREQUAL "VkLayer_DeviceMemoryReport")
         set(layer_dir "device_memory_report/")
+    elseif(layer STREQUAL "VkLayer_LimitExtensions")
+        set(layer_dir "limit_extensions/")
     else()
         set(layer_dir "")
     endif()
@@ -327,6 +345,8 @@ foreach(layer ${TOOL_LAYERS})
         set(INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/screenshot/json/${layer}.json.in")
     elseif(layer STREQUAL "VkLayer_DeviceMemoryReport")
         set(INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/device_memory_report/${layer}.json.in")
+    elseif(layer STREQUAL "VkLayer_LimitExtensions")
+        set(INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/limit_extensions/${layer}.json.in")
     else()
         set(INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/json/${layer}.json.in")
     endif()
