@@ -32,7 +32,38 @@ extern std::thread screenshotWriterThread;
 extern bool shutdownScreenshotThread;
 extern bool screenshotThreadStarted;
 extern VkuLayerSettingSet globalLayerSettingSet;
+extern VkQueue getQueueForScreenshot(VkDevice device);
 }  // namespace screenshot
+
+namespace {
+
+thread_local VkDevice g_next_mock_device = VK_NULL_HANDLE;
+
+VKAPI_ATTR VkResult VKAPI_CALL MockCreateDevice(VkPhysicalDevice, const VkDeviceCreateInfo*, const VkAllocationCallbacks*,
+                                                VkDevice* out_device) {
+    *out_device = g_next_mock_device;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL MockDestroyDevice(VkDevice, const VkAllocationCallbacks*) {}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL MockChainGipa(VkInstance, const char* name) {
+    if (std::strcmp(name, "vkCreateDevice") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(&MockCreateDevice);
+    }
+    return nullptr;
+}
+
+VkResult CreateMockDevice(VkPhysicalDevice physical_device, VkDevice target_device, PFN_vkGetDeviceProcAddr chain_gdpa,
+                          VkDevice* out_device) {
+    g_next_mock_device = target_device;
+    VkLayerDeviceLink link{nullptr, &MockChainGipa, chain_gdpa};
+    VkLayerDeviceCreateInfo chain{VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO, nullptr, VK_LAYER_LINK_INFO, {&link}};
+    VkDeviceCreateInfo create_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &chain};
+    return layersvt::LayerBaseTestPeer::CreateDevice(physical_device, &create_info, nullptr, out_device);
+}
+
+}  // namespace
 
 static const char* kLayerName = "VK_LAYER_LUNARG_screenshot";
 
@@ -179,6 +210,289 @@ TEST_F(ScreenshotTests, ManifestTest) {
     EXPECT_STREQ(tool.layer, kLayerName);
 }
 
+TEST_F(ScreenshotTests, SwapchainCommandsRequireDownstreamTest) {
+    TEST_DESCRIPTION("Verify LayerBase centrally gates Screenshot queue and VK_KHR_swapchain hooks on downstream support");
+
+    void* mock_instance_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1111));
+    auto mock_instance = reinterpret_cast<VkInstance>(&mock_instance_vtable);
+    void* mock_device_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x2222));
+    auto mock_device = reinterpret_cast<VkDevice>(&mock_device_vtable);
+
+    // Without registered dispatch tables, no downstream-backed device commands resolve.
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkGetDeviceQueue"), nullptr);
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkCreateSwapchainKHR"), nullptr);
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkGetDeviceQueue"), nullptr);
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkCreateSwapchainKHR"), nullptr);
+
+    // When downstream exposes only core queue queries, queue hooks resolve while swapchain hooks remain nullptr.
+    static const PFN_vkVoidFunction downstream_stub = reinterpret_cast<PFN_vkVoidFunction>(+[]() {});
+    auto& dtm = layersvt::LayerBaseTestPeer::GetDispatchTableManager(*layersvt::LayerBase::Get());
+    auto* inst_table = dtm.InitInstanceTable(mock_instance, [](VkInstance, const char* name) -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkGetDeviceQueue") == 0 || std::strcmp(name, "vkGetDeviceQueue2") == 0) {
+            return downstream_stub;
+        }
+        return nullptr;
+    });
+    auto* dev_table = dtm.InitDeviceTable(mock_device, [](VkDevice, const char* name) -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkGetDeviceQueue") == 0 || std::strcmp(name, "vkGetDeviceQueue2") == 0) {
+            return downstream_stub;
+        }
+        return nullptr;
+    });
+
+    for (const char* command : {"vkGetDeviceQueue", "vkGetDeviceQueue2"}) {
+        const PFN_vkVoidFunction layer_hook = layersvt::LayerBaseTestPeer::GetKnownDeviceCommand(command);
+        EXPECT_NE(layer_hook, nullptr) << command;
+        EXPECT_NE(layer_hook, downstream_stub) << command;
+        EXPECT_EQ(layersvt::LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, command), layer_hook) << command;
+        EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(mock_device, command), layer_hook) << command;
+    }
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkCreateSwapchainKHR"), nullptr);
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkDestroySwapchainKHR"), nullptr);
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkQueuePresentKHR"), nullptr);
+
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkCreateSwapchainKHR"), nullptr);
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkDestroySwapchainKHR"), nullptr);
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkQueuePresentKHR"), nullptr);
+
+    // Once downstream exposes VK_KHR_swapchain, both GIPA and GDPA resolve Screenshot's swapchain hooks.
+    inst_table->GetInstanceProcAddr = [](VkInstance, const char* name) -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkCreateSwapchainKHR") == 0 || std::strcmp(name, "vkDestroySwapchainKHR") == 0 ||
+            std::strcmp(name, "vkQueuePresentKHR") == 0) {
+            return downstream_stub;
+        }
+        return nullptr;
+    };
+    dev_table->GetDeviceProcAddr = [](VkDevice, const char* name) -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkCreateSwapchainKHR") == 0 || std::strcmp(name, "vkDestroySwapchainKHR") == 0 ||
+            std::strcmp(name, "vkQueuePresentKHR") == 0) {
+            return downstream_stub;
+        }
+        return nullptr;
+    };
+    for (const char* command : {"vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkQueuePresentKHR"}) {
+        const PFN_vkVoidFunction layer_hook = layersvt::LayerBaseTestPeer::GetKnownDeviceCommand(command);
+        EXPECT_NE(layer_hook, nullptr) << command;
+        EXPECT_NE(layer_hook, downstream_stub) << command;
+        EXPECT_EQ(layersvt::LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, command), layer_hook) << command;
+        EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(mock_device, command), layer_hook) << command;
+    }
+}
+
+TEST_F(ScreenshotTests, DeviceLifecycleAndCleanupTest) {
+    TEST_DESCRIPTION("Verify CreateDevice tracks devices and DestroyDevice cleans up dispatch tables and deviceMap");
+
+    void* mock_instance_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000));
+    auto mock_instance = reinterpret_cast<VkInstance>(&mock_instance_vtable);
+    auto mock_physical_device = reinterpret_cast<VkPhysicalDevice>(&mock_instance_vtable);
+
+    static void* mock_dev1_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x2000));
+    static void* mock_dev2_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x3000));
+    static const VkDevice kMockDev1 = reinterpret_cast<VkDevice>(&mock_dev1_vtable);
+    static const VkDevice kMockDev2 = reinterpret_cast<VkDevice>(&mock_dev2_vtable);
+    static void* mock_queue1_vtable = mock_dev1_vtable;
+    static void* mock_queue2_vtable = mock_dev2_vtable;
+    static const VkQueue kMockQueue1 = reinterpret_cast<VkQueue>(&mock_queue1_vtable);
+    static const VkQueue kMockQueue2 = reinterpret_cast<VkQueue>(&mock_queue2_vtable);
+
+    struct MockDispatch {
+        static VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice,
+                                                                                 uint32_t* pQueueFamilyPropertyCount,
+                                                                                 VkQueueFamilyProperties* pQueueFamilyProperties) {
+            if (pQueueFamilyProperties == nullptr) {
+                *pQueueFamilyPropertyCount = 1;
+                return;
+            }
+            if (*pQueueFamilyPropertyCount > 0) {
+                pQueueFamilyProperties[0] = {};
+                pQueueFamilyProperties[0].queueFlags = VK_QUEUE_GRAPHICS_BIT;
+                pQueueFamilyProperties[0].queueCount = 1;
+                *pQueueFamilyPropertyCount = 1;
+            }
+        }
+        static VKAPI_ATTR VkBool32 VKAPI_CALL GetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice, uint32_t) {
+            return VK_TRUE;
+        }
+        static VKAPI_ATTR void VKAPI_CALL GetDeviceQueue(VkDevice device, uint32_t, uint32_t, VkQueue* pQueue) {
+            if (device == kMockDev1) {
+                *pQueue = kMockQueue1;
+            } else if (device == kMockDev2) {
+                *pQueue = kMockQueue2;
+            } else {
+                *pQueue = VK_NULL_HANDLE;
+            }
+        }
+        static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL InstanceGipa(VkInstance, const char* name) {
+            if (std::strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties") == 0) {
+                return reinterpret_cast<PFN_vkVoidFunction>(&GetPhysicalDeviceQueueFamilyProperties);
+            }
+            if (std::strcmp(name, "vkGetPhysicalDeviceWin32PresentationSupportKHR") == 0) {
+                return reinterpret_cast<PFN_vkVoidFunction>(&GetPhysicalDeviceWin32PresentationSupportKHR);
+            }
+            return nullptr;
+        }
+        static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ChainGdpa(VkDevice, const char* name) {
+            if (std::strcmp(name, "vkDestroyDevice") == 0) {
+                return reinterpret_cast<PFN_vkVoidFunction>(&MockDestroyDevice);
+            }
+            if (std::strcmp(name, "vkGetDeviceQueue") == 0) {
+                return reinterpret_cast<PFN_vkVoidFunction>(&GetDeviceQueue);
+            }
+            return nullptr;
+        }
+    };
+
+    auto& dtm = layersvt::LayerBaseTestPeer::GetDispatchTableManager(*layersvt::LayerBase::Get());
+    dtm.InitInstanceTable(mock_instance, &MockDispatch::InstanceGipa);
+
+    struct ScopedDevice {
+        ~ScopedDevice() { Reset(); }
+        void Reset() {
+            if (handle != VK_NULL_HANDLE) {
+                layersvt::LayerBaseTestPeer::DestroyDevice(handle, nullptr);
+                handle = VK_NULL_HANDLE;
+            }
+        }
+        VkDevice handle = VK_NULL_HANDLE;
+    };
+
+    auto create_device = [&](VkDevice target_device, ScopedDevice& out_device) -> VkResult {
+        return CreateMockDevice(mock_physical_device, target_device, &MockDispatch::ChainGdpa, &out_device.handle);
+    };
+
+    ScopedDevice dev1;
+    ScopedDevice dev2;
+    ASSERT_EQ(create_device(kMockDev1, dev1), VK_SUCCESS);
+    ASSERT_EQ(dev1.handle, kMockDev1);
+    ASSERT_EQ(create_device(kMockDev2, dev2), VK_SUCCESS);
+    ASSERT_EQ(dev2.handle, kMockDev2);
+
+    EXPECT_NE(layersvt::LayerBaseTestPeer::GetDeviceDispatchTable(dev1.handle), nullptr);
+    EXPECT_NE(layersvt::LayerBaseTestPeer::GetDeviceDispatchTable(dev2.handle), nullptr);
+
+    // Register queues through Screenshot's vkGetDeviceQueue hook so deviceMap tracking is observable even under -DNDEBUG.
+    auto get_device_queue1 =
+        reinterpret_cast<PFN_vkGetDeviceQueue>(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(dev1.handle, "vkGetDeviceQueue"));
+    auto get_device_queue2 =
+        reinterpret_cast<PFN_vkGetDeviceQueue>(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(dev2.handle, "vkGetDeviceQueue"));
+    ASSERT_NE(get_device_queue1, nullptr);
+    ASSERT_NE(get_device_queue2, nullptr);
+
+    VkQueue queue1 = VK_NULL_HANDLE;
+    VkQueue queue2 = VK_NULL_HANDLE;
+    get_device_queue1(dev1.handle, 0, 0, &queue1);
+    get_device_queue2(dev2.handle, 0, 0, &queue2);
+    EXPECT_EQ(queue1, kMockQueue1);
+    EXPECT_EQ(queue2, kMockQueue2);
+
+    {
+        std::lock_guard<std::mutex> lock(screenshot::globalLock);
+        EXPECT_EQ(screenshot::getQueueForScreenshot(dev1.handle), kMockQueue1);
+        EXPECT_EQ(screenshot::getQueueForScreenshot(dev2.handle), kMockQueue2);
+    }
+
+    // Null-device teardown is a no-op and leaves both tracked devices and queues intact.
+    layersvt::LayerBaseTestPeer::DestroyDevice(VK_NULL_HANDLE, nullptr);
+    EXPECT_NE(layersvt::LayerBaseTestPeer::GetDeviceDispatchTable(dev1.handle), nullptr);
+    EXPECT_NE(layersvt::LayerBaseTestPeer::GetDeviceDispatchTable(dev2.handle), nullptr);
+    {
+        std::lock_guard<std::mutex> lock(screenshot::globalLock);
+        EXPECT_EQ(screenshot::getQueueForScreenshot(dev1.handle), kMockQueue1);
+        EXPECT_EQ(screenshot::getQueueForScreenshot(dev2.handle), kMockQueue2);
+    }
+
+    // Destroying dev1 clears dev1's dispatch table and deviceMap entry while keeping dev2 and its queue intact.
+    dev1.Reset();
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceDispatchTable(kMockDev1), nullptr);
+    EXPECT_NE(layersvt::LayerBaseTestPeer::GetDeviceDispatchTable(dev2.handle), nullptr);
+    {
+        std::lock_guard<std::mutex> lock(screenshot::globalLock);
+#ifdef NDEBUG
+        // In Debug, getQueueForScreenshot asserts on missing entries; PostCreateDevice's duplicate assert checks erasure below.
+        EXPECT_EQ(screenshot::getQueueForScreenshot(kMockDev1), VK_NULL_HANDLE);
+#endif
+        EXPECT_EQ(screenshot::getQueueForScreenshot(dev2.handle), kMockQueue2);
+    }
+
+    // Re-creating dev1 trips PostCreateDevice's duplicate assert in Debug if erase failed and has no stale queue.
+    ASSERT_EQ(create_device(kMockDev1, dev1), VK_SUCCESS);
+    ASSERT_EQ(dev1.handle, kMockDev1);
+    EXPECT_NE(layersvt::LayerBaseTestPeer::GetDeviceDispatchTable(dev1.handle), nullptr);
+    {
+        std::lock_guard<std::mutex> lock(screenshot::globalLock);
+        EXPECT_EQ(screenshot::getQueueForScreenshot(dev1.handle), VK_NULL_HANDLE);
+        EXPECT_EQ(screenshot::getQueueForScreenshot(dev2.handle), kMockQueue2);
+    }
+
+    dev1.Reset();
+    dev2.Reset();
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceDispatchTable(kMockDev1), nullptr);
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceDispatchTable(kMockDev2), nullptr);
+#ifdef NDEBUG
+    {
+        std::lock_guard<std::mutex> lock(screenshot::globalLock);
+        EXPECT_EQ(screenshot::getQueueForScreenshot(kMockDev1), VK_NULL_HANDLE);
+        EXPECT_EQ(screenshot::getQueueForScreenshot(kMockDev2), VK_NULL_HANDLE);
+    }
+#endif
+}
+
+TEST_F(ScreenshotTests, ConcurrentDeviceCreateDestroyTest) {
+    TEST_DESCRIPTION("Verify concurrent CreateDevice and DestroyDevice across threads synchronize deviceMap cleanly");
+
+    void* mock_instance_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x5000));
+    auto mock_instance = reinterpret_cast<VkInstance>(&mock_instance_vtable);
+    auto mock_physical_device = reinterpret_cast<VkPhysicalDevice>(&mock_instance_vtable);
+
+    struct MockDispatch {
+        static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL NullGipa(VkInstance, const char*) { return nullptr; }
+        static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ChainGdpa(VkDevice, const char* name) {
+            if (std::strcmp(name, "vkDestroyDevice") == 0) {
+                return reinterpret_cast<PFN_vkVoidFunction>(&MockDestroyDevice);
+            }
+            return nullptr;
+        }
+    };
+
+    auto& dtm = layersvt::LayerBaseTestPeer::GetDispatchTableManager(*layersvt::LayerBase::Get());
+    dtm.InitInstanceTable(mock_instance, &MockDispatch::NullGipa);
+
+    constexpr int kThreadCount = 4;
+    constexpr int kIterations = 100;
+
+    std::vector<void*> mock_device_vtables(kThreadCount);
+    for (int t = 0; t < kThreadCount; ++t) {
+        mock_device_vtables[t] = reinterpret_cast<void*>(static_cast<uintptr_t>(0x6000 + t + 1));
+    }
+
+    std::vector<std::thread> threads;
+    threads.reserve(kThreadCount);
+    for (int t = 0; t < kThreadCount; ++t) {
+        threads.emplace_back([&, t]() {
+            VkDevice thread_device = reinterpret_cast<VkDevice>(&mock_device_vtables[t]);
+            for (int i = 0; i < kIterations; ++i) {
+                VkDevice created_device = VK_NULL_HANDLE;
+                VkResult res = CreateMockDevice(mock_physical_device, thread_device, &MockDispatch::ChainGdpa, &created_device);
+                EXPECT_EQ(res, VK_SUCCESS);
+                EXPECT_EQ(created_device, thread_device);
+                if (res == VK_SUCCESS) {
+                    EXPECT_NE(layersvt::LayerBaseTestPeer::GetDeviceDispatchTable(created_device), nullptr);
+                    layersvt::LayerBaseTestPeer::DestroyDevice(created_device, nullptr);
+                    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceDispatchTable(thread_device), nullptr);
+                }
+            }
+        });
+    }
+
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    for (int t = 0; t < kThreadCount; ++t) {
+        EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceDispatchTable(reinterpret_cast<VkDevice>(&mock_device_vtables[t])),
+                  nullptr);
+    }
+}
+
 TEST_F(ScreenshotTests, TemplateMethodDispatchTest) {
     TEST_DESCRIPTION("Verify Screenshot layer-specific hooks and LayerBase template method dispatching");
 
@@ -250,106 +564,6 @@ TEST_F(ScreenshotTests, TemplateMethodDispatchTest) {
               layersvt::LayerBaseTestPeer::GetKnownDeviceCommand("vkGetDeviceQueue"));
     EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkGetDeviceQueue2"),
               layersvt::LayerBaseTestPeer::GetKnownDeviceCommand("vkGetDeviceQueue2"));
-}
-
-TEST_F(ScreenshotTests, SwapchainDeviceCommandWsiGatingTest) {
-    TEST_DESCRIPTION("Verify GetDeviceProcAddr gates swapchain hooks on VK_KHR_swapchain enablement at CreateDevice");
-
-    static void* mock_instance_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000));
-    auto mock_instance = reinterpret_cast<VkInstance>(&mock_instance_vtable);
-    auto mock_physical_device = reinterpret_cast<VkPhysicalDevice>(&mock_instance_vtable);
-
-    static void* mock_dev_no_wsi_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x2000));
-    static void* mock_dev_wsi_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x3000));
-    static VkDevice next_device = VK_NULL_HANDLE;
-    static const PFN_vkVoidFunction downstream_swapchain_stub = reinterpret_cast<PFN_vkVoidFunction>(+[]() {});
-
-    auto& dtm = layersvt::LayerBaseTestPeer::GetDispatchTableManager(*layersvt::LayerBase::Get());
-    dtm.InitInstanceTable(mock_instance, [](VkInstance, const char*) -> PFN_vkVoidFunction { return nullptr; });
-
-    PFN_vkGetInstanceProcAddr mock_gipa = [](VkInstance, const char* name) -> PFN_vkVoidFunction {
-        if (std::strcmp(name, "vkCreateDevice") == 0) {
-            return reinterpret_cast<PFN_vkVoidFunction>(
-                +[](VkPhysicalDevice, const VkDeviceCreateInfo*, const VkAllocationCallbacks*, VkDevice* out_device) -> VkResult {
-                    *out_device = next_device;
-                    return VK_SUCCESS;
-                });
-        }
-        return nullptr;
-    };
-    PFN_vkGetDeviceProcAddr mock_gdpa = [](VkDevice, const char* name) -> PFN_vkVoidFunction {
-        if (std::strcmp(name, "vkDestroyDevice") == 0) {
-            return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, const VkAllocationCallbacks*) {});
-        }
-        if (std::strcmp(name, "vkCreateSwapchainKHR") == 0 || std::strcmp(name, "vkDestroySwapchainKHR") == 0 ||
-            std::strcmp(name, "vkQueuePresentKHR") == 0) {
-            return downstream_swapchain_stub;
-        }
-        return nullptr;
-    };
-
-    struct ScopedDevice {
-        ~ScopedDevice() {
-            if (handle != VK_NULL_HANDLE) {
-                layersvt::LayerBaseTestPeer::DestroyDevice(handle, nullptr);
-            }
-        }
-        VkDevice handle = VK_NULL_HANDLE;
-    };
-    const char* const swapchain_commands[] = {"vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkQueuePresentKHR"};
-
-    // 1. Device created without VK_KHR_swapchain passes swapchain commands through to the downstream command.
-    next_device = reinterpret_cast<VkDevice>(&mock_dev_no_wsi_vtable);
-    VkLayerDeviceLink link_no_wsi{nullptr, mock_gipa, mock_gdpa};
-    VkLayerDeviceCreateInfo chain_no_wsi{VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO, nullptr, VK_LAYER_LINK_INFO, {&link_no_wsi}};
-    VkDeviceCreateInfo create_info_no_wsi{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &chain_no_wsi};
-    ScopedDevice dev_no_wsi;
-    ASSERT_EQ(layersvt::LayerBaseTestPeer::CreateDevice(mock_physical_device, &create_info_no_wsi, nullptr, &dev_no_wsi.handle),
-              VK_SUCCESS);
-    for (const char* command : swapchain_commands) {
-        EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(dev_no_wsi.handle, command), downstream_swapchain_stub) << command;
-    }
-
-    // 2. Device created with VK_KHR_swapchain resolves swapchain commands to the layer hooks.
-    next_device = reinterpret_cast<VkDevice>(&mock_dev_wsi_vtable);
-    const char* wsi_ext = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-    VkLayerDeviceLink link_wsi{nullptr, mock_gipa, mock_gdpa};
-    VkLayerDeviceCreateInfo chain_wsi{VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO, nullptr, VK_LAYER_LINK_INFO, {&link_wsi}};
-    VkDeviceCreateInfo create_info_wsi{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &chain_wsi};
-    create_info_wsi.enabledExtensionCount = 1;
-    create_info_wsi.ppEnabledExtensionNames = &wsi_ext;
-    ScopedDevice dev_wsi;
-    ASSERT_EQ(layersvt::LayerBaseTestPeer::CreateDevice(mock_physical_device, &create_info_wsi, nullptr, &dev_wsi.handle),
-              VK_SUCCESS);
-    for (const char* command : swapchain_commands) {
-        const PFN_vkVoidFunction layer_hook = layersvt::LayerBaseTestPeer::GetKnownDeviceCommand(command);
-        EXPECT_NE(layer_hook, downstream_swapchain_stub) << command;
-        EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(dev_wsi.handle, command), layer_hook) << command;
-    }
-}
-
-TEST_F(ScreenshotTests, SwapchainDeviceCommandWithoutPostCreateDeviceTest) {
-    TEST_DESCRIPTION(
-        "Verify GetDeviceProcAddr for swapchain commands returns downstream stub without crashing when PostCreateDevice was not "
-        "called");
-
-    void* mock_device_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x3500));
-    auto mock_device = reinterpret_cast<VkDevice>(&mock_device_vtable);
-    static const PFN_vkVoidFunction downstream_swapchain_stub = reinterpret_cast<PFN_vkVoidFunction>(+[]() {});
-
-    auto& dtm = layersvt::LayerBaseTestPeer::GetDispatchTableManager(*layersvt::LayerBase::Get());
-    dtm.InitDeviceTable(mock_device, [](VkDevice, const char* name) -> PFN_vkVoidFunction {
-        if (std::strcmp(name, "vkCreateSwapchainKHR") == 0 || std::strcmp(name, "vkDestroySwapchainKHR") == 0 ||
-            std::strcmp(name, "vkQueuePresentKHR") == 0) {
-            return downstream_swapchain_stub;
-        }
-        return nullptr;
-    });
-
-    const char* const swapchain_commands[] = {"vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkQueuePresentKHR"};
-    for (const char* command : swapchain_commands) {
-        EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(mock_device, command), downstream_swapchain_stub) << command;
-    }
 }
 
 TEST_F(ScreenshotTests, LayerResetStopsWriterThreadWithoutDestroyInstance) {
