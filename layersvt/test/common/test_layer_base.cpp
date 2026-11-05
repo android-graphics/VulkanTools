@@ -486,21 +486,41 @@ TEST(LayerBaseTest, GetKnownCommandsCommon) {
 
 class TestDerivedLayer : public LayerBase {
    public:
+    static inline auto mock_provided_instance_function =
+        reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0x11112222));
+    static inline auto mock_provided_device_function =
+        reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0x33334444));
     static inline auto mock_custom_instance_function =
         reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0x12345678));
     static inline auto mock_custom_device_function =
         reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0x87654321));
 
    protected:
+    PFN_vkVoidFunction GetProvidedInstanceCommand(VkInstance, const char* command_name) override {
+        if (std::strcmp(command_name, "vkProvidedInstanceCmd") == 0) {
+            return mock_provided_instance_function;
+        }
+        return nullptr;
+    }
+
+    PFN_vkVoidFunction GetProvidedDeviceCommand(VkDevice, const char* command_name) override {
+        if (std::strcmp(command_name, "vkProvidedDeviceCmd") == 0) {
+            return mock_provided_device_function;
+        }
+        return nullptr;
+    }
+
     PFN_vkVoidFunction GetLayerInstanceCommand(VkInstance, const char* command_name) override {
-        if (std::strcmp(command_name, "vkCustomInstanceCmd") == 0) {
+        if (std::strcmp(command_name, "vkCustomInstanceCmd") == 0 ||
+            std::strcmp(command_name, "vkUnsupportedInstanceCmd") == 0) {
             return mock_custom_instance_function;
         }
         return nullptr;
     }
 
     PFN_vkVoidFunction GetLayerDeviceCommand(VkDevice, const char* command_name) override {
-        if (std::strcmp(command_name, "vkCustomDeviceCmd") == 0) {
+        if (std::strcmp(command_name, "vkCustomDeviceCmd") == 0 ||
+            std::strcmp(command_name, "vkUnsupportedDeviceCmd") == 0) {
             return mock_custom_device_function;
         }
         return nullptr;
@@ -510,11 +530,15 @@ class TestDerivedLayer : public LayerBase {
 TEST(LayerBaseTest, LayerSpecificOverrideHooks) {
     TestDerivedLayer layer;
 
-    // Custom commands handled by virtual hooks
+    // Provided and intercepted commands handled by virtual hooks when queried with VK_NULL_HANDLE
+    EXPECT_EQ(LayerBaseTestPeer::GetKnownInstanceCommand("vkProvidedInstanceCmd"),
+              TestDerivedLayer::mock_provided_instance_function);
+    EXPECT_EQ(LayerBaseTestPeer::GetKnownDeviceCommand("vkProvidedDeviceCmd"),
+              TestDerivedLayer::mock_provided_device_function);
     EXPECT_EQ(LayerBaseTestPeer::GetKnownInstanceCommand("vkCustomInstanceCmd"), TestDerivedLayer::mock_custom_instance_function);
     EXPECT_EQ(LayerBaseTestPeer::GetKnownDeviceCommand("vkCustomDeviceCmd"), TestDerivedLayer::mock_custom_device_function);
 
-    // Common commands still handled by base template method fallback
+    // Built-in commands handled by LayerBase dispatch thunks
     EXPECT_NE(LayerBaseTestPeer::GetKnownInstanceCommand("vkGetInstanceProcAddr"), nullptr);
     EXPECT_NE(LayerBaseTestPeer::GetKnownInstanceCommand("vkCreateInstance"), nullptr);
     EXPECT_NE(LayerBaseTestPeer::GetKnownInstanceCommand("vkCreateDevice"), nullptr);
@@ -538,6 +562,8 @@ TEST(LayerBaseTest, ProcAddrDispatchChain) {
     // Non-global commands must return nullptr when instance is VK_NULL_HANDLE
     EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(VK_NULL_HANDLE, "vkDestroyInstance"), nullptr);
     EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateDevice"), nullptr);
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(VK_NULL_HANDLE, "vkProvidedInstanceCmd"), nullptr);
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(VK_NULL_HANDLE, "vkProvidedDeviceCmd"), nullptr);
     EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(VK_NULL_HANDLE, "vkCustomInstanceCmd"), nullptr);
     EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(VK_NULL_HANDLE, "vkCustomDeviceCmd"), nullptr);
     EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(VK_NULL_HANDLE, "vkNextLayerCmd"), nullptr);
@@ -546,6 +572,7 @@ TEST(LayerBaseTest, ProcAddrDispatchChain) {
     EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(VK_NULL_HANDLE, "vkGetDeviceProcAddr"), nullptr);
     EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(VK_NULL_HANDLE, "vkDestroyDevice"), nullptr);
     EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(VK_NULL_HANDLE, "vkCreateDevice"), nullptr);
+    EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(VK_NULL_HANDLE, "vkProvidedDeviceCmd"), nullptr);
     EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(VK_NULL_HANDLE, "vkCustomDeviceCmd"), nullptr);
     EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(VK_NULL_HANDLE, "vkNextLayerCmd"), nullptr);
 
@@ -553,20 +580,36 @@ TEST(LayerBaseTest, ProcAddrDispatchChain) {
     void* mock_instance_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x11223344));
     auto mock_instance = reinterpret_cast<VkInstance>(&mock_instance_vtable);
     static auto mock_next_instance_command = reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0xABCDEF01));
+    static auto mock_downstream_backed = reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0xABCDEF09));
 
     dispatch_table_manager.InitInstanceTable(mock_instance, [](VkInstance, const char* function_name) -> PFN_vkVoidFunction {
         if (std::strcmp(function_name, "vkNextLayerInstCmd") == 0) {
             return mock_next_instance_command;
         }
+        if (std::strcmp(function_name, "vkCustomInstanceCmd") == 0 ||
+            std::strcmp(function_name, "vkCustomDeviceCmd") == 0) {
+            return mock_downstream_backed;
+        }
         return nullptr;
     });
 
+    // Layer-provided commands return unconditionally without downstream support.
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkProvidedInstanceCmd"),
+              TestDerivedLayer::mock_provided_instance_function);
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkProvidedDeviceCmd"),
+              TestDerivedLayer::mock_provided_device_function);
+    // Downstream-gated hooks return the layer hook when downstream exposes them, and nullptr otherwise.
     EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkCustomInstanceCmd"),
               TestDerivedLayer::mock_custom_instance_function);
     EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkCustomDeviceCmd"),
               TestDerivedLayer::mock_custom_device_function);
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkUnsupportedInstanceCmd"), nullptr);
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkUnsupportedDeviceCmd"), nullptr);
+    // Built-in instance and device commands resolve without requiring downstream GIPA slots.
     EXPECT_NE(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkCreateDevice"), nullptr);
     EXPECT_NE(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkDestroyInstance"), nullptr);
+    EXPECT_NE(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkGetDeviceProcAddr"), nullptr);
+    EXPECT_NE(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkDestroyDevice"), nullptr);
     EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkNextLayerInstCmd"), mock_next_instance_command);
     EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkUnimplementedCmd"), nullptr);
 
@@ -579,87 +622,149 @@ TEST(LayerBaseTest, ProcAddrDispatchChain) {
         if (std::strcmp(function_name, "vkNextLayerDevCmd") == 0) {
             return mock_next_device_command;
         }
+        if (std::strcmp(function_name, "vkCustomDeviceCmd") == 0) {
+            return mock_downstream_backed;
+        }
         return nullptr;
     });
 
+    EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkProvidedDeviceCmd"),
+              TestDerivedLayer::mock_provided_device_function);
     EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkCustomDeviceCmd"),
               TestDerivedLayer::mock_custom_device_function);
+    EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkUnsupportedDeviceCmd"), nullptr);
     EXPECT_NE(LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkGetDeviceProcAddr"), nullptr);
     EXPECT_NE(LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkDestroyDevice"), nullptr);
     // Instance commands must return nullptr via GetDeviceProcAddr even with valid device
     EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkCreateDevice"), nullptr);
     EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkDestroyInstance"), nullptr);
+    EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkProvidedInstanceCmd"), nullptr);
     EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkNextLayerDevCmd"), mock_next_device_command);
     EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(mock_device, "vkUnimplementedCmd"), nullptr);
 }
 
 class HandleTrackingLayer : public LayerBase {
    public:
-    static inline auto mock_hook = reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0x13572468));
-    VkInstance last_instance = VK_NULL_HANDLE;
-    VkDevice last_device = VK_NULL_HANDLE;
-    int device_hook_calls = 0;
+    static inline auto mock_provided_inst = reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0x24681357));
+    static inline auto mock_provided_dev = reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0x24681358));
+    static inline auto mock_inst_hook = reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0x13572467));
+    static inline auto mock_dev_hook = reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0x13572468));
+
+    VkInstance last_provided_instance = VK_NULL_HANDLE;
+    VkDevice last_provided_device = VK_NULL_HANDLE;
+    VkInstance last_layer_instance = VK_NULL_HANDLE;
+    VkDevice last_layer_device = VK_NULL_HANDLE;
 
    protected:
+    PFN_vkVoidFunction GetProvidedInstanceCommand(VkInstance instance, const char* command_name) override {
+        if (std::strcmp(command_name, "vkProvidedInstCmd") == 0) {
+            last_provided_instance = instance;
+            return mock_provided_inst;
+        }
+        return nullptr;
+    }
+
+    PFN_vkVoidFunction GetProvidedDeviceCommand(VkDevice device, const char* command_name) override {
+        if (std::strcmp(command_name, "vkProvidedDevCmd") == 0) {
+            last_provided_device = device;
+            return mock_provided_dev;
+        }
+        return nullptr;
+    }
+
     PFN_vkVoidFunction GetLayerInstanceCommand(VkInstance instance, const char* command_name) override {
-        if (std::strcmp(command_name, "vkCreateInstance") == 0 || std::strcmp(command_name, "vkDestroyInstance") == 0) {
-            last_instance = instance;
+        if (std::strcmp(command_name, "vkEnumerateInstanceVersion") == 0 ||
+            std::strcmp(command_name, "vkDownstreamInstExtCmd") == 0) {
+            last_layer_instance = instance;
+            return mock_inst_hook;
         }
         return nullptr;
     }
 
     PFN_vkVoidFunction GetLayerDeviceCommand(VkDevice device, const char* command_name) override {
-        if (std::strcmp(command_name, "vkDownstreamExtCmd") != 0) {
-            return nullptr;
+        if (std::strcmp(command_name, "vkDownstreamExtCmd") == 0) {
+            last_layer_device = device;
+            return mock_dev_hook;
         }
-        last_device = device;
-        ++device_hook_calls;
-        // Intercept the extension command only if downstream supports it.
-        if (device != VK_NULL_HANDLE &&
-            DispatchDownstreamOr<&VkuDeviceDispatchTable::GetDeviceProcAddr>(nullptr, device, command_name) == nullptr) {
-            return nullptr;
-        }
-        return mock_hook;
+        return nullptr;
     }
 };
 
-TEST(LayerBaseTest, LayerCommandHooksReceiveHandles) {
+TEST(LayerBaseTest, LayerCommandHooksReceiveHandlesAndCentralGating) {
     HandleTrackingLayer layer;
     auto& dispatch_table_manager = LayerBaseTestPeer::GetDispatchTableManager(layer);
 
-    void* mock_instance_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x11223344));
-    auto mock_instance = reinterpret_cast<VkInstance>(&mock_instance_vtable);
-    dispatch_table_manager.InitInstanceTable(mock_instance, [](VkInstance, const char*) -> PFN_vkVoidFunction { return nullptr; });
+    static auto mock_downstream_command = reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0xABCDEF03));
 
-    // Global commands pass VK_NULL_HANDLE; non-global commands pass the queried instance.
-    layer.last_instance = mock_instance;
-    EXPECT_NE(LayerBaseTestPeer::GetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"), nullptr);
-    EXPECT_EQ(layer.last_instance, VK_NULL_HANDLE);
-    EXPECT_NE(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkDestroyInstance"), nullptr);
-    EXPECT_EQ(layer.last_instance, mock_instance);
+    void* unsupported_instance_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x11223344));
+    auto unsupported_instance = reinterpret_cast<VkInstance>(&unsupported_instance_vtable);
+    dispatch_table_manager.InitInstanceTable(
+        unsupported_instance, [](VkInstance, const char*) -> PFN_vkVoidFunction { return nullptr; });
 
-    // Device commands queried through vkGetInstanceProcAddr receive VK_NULL_HANDLE.
-    layer.last_device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x1));
-    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(mock_instance, "vkDownstreamExtCmd"), HandleTrackingLayer::mock_hook);
-    EXPECT_EQ(layer.last_device, VK_NULL_HANDLE);
+    void* supported_instance_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x22334455));
+    auto supported_instance = reinterpret_cast<VkInstance>(&supported_instance_vtable);
+    dispatch_table_manager.InitInstanceTable(
+        supported_instance, [](VkInstance, const char* function_name) -> PFN_vkVoidFunction {
+            if (std::strcmp(function_name, "vkEnumerateInstanceVersion") == 0 ||
+                std::strcmp(function_name, "vkDownstreamInstExtCmd") == 0 ||
+                std::strcmp(function_name, "vkDownstreamExtCmd") == 0) {
+                return mock_downstream_command;
+            }
+            return nullptr;
+        });
 
-    // Device without downstream support: the hook returns nullptr and lookup falls through downstream.
+    // Global command passes VK_NULL_HANDLE when queried with null instance, is gated when queried
+    // with an instance lacking downstream support, and passes instance when downstream supports it.
+    layer.last_layer_instance = supported_instance;
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"),
+              HandleTrackingLayer::mock_inst_hook);
+    EXPECT_EQ(layer.last_layer_instance, VK_NULL_HANDLE);
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(unsupported_instance, "vkEnumerateInstanceVersion"), nullptr);
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(supported_instance, "vkEnumerateInstanceVersion"),
+              HandleTrackingLayer::mock_inst_hook);
+    EXPECT_EQ(layer.last_layer_instance, supported_instance);
+
+    // Provided commands resolve without downstream support and receive instance / VK_NULL_HANDLE.
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(unsupported_instance, "vkProvidedInstCmd"),
+              HandleTrackingLayer::mock_provided_inst);
+    EXPECT_EQ(layer.last_provided_instance, unsupported_instance);
+    layer.last_provided_device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x1));
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(unsupported_instance, "vkProvidedDevCmd"),
+              HandleTrackingLayer::mock_provided_dev);
+    EXPECT_EQ(layer.last_provided_device, VK_NULL_HANDLE);
+
+    // Instance and device hooks in GetLayer*Command are centrally gated by LayerBase::GetInstanceProcAddr.
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(unsupported_instance, "vkDownstreamInstExtCmd"), nullptr);
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(unsupported_instance, "vkDownstreamExtCmd"), nullptr);
+
+    layer.last_layer_instance = VK_NULL_HANDLE;
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(supported_instance, "vkDownstreamInstExtCmd"),
+              HandleTrackingLayer::mock_inst_hook);
+    EXPECT_EQ(layer.last_layer_instance, supported_instance);
+
+    layer.last_layer_device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x1));
+    EXPECT_EQ(LayerBaseTestPeer::GetInstanceProcAddr(supported_instance, "vkDownstreamExtCmd"),
+              HandleTrackingLayer::mock_dev_hook);
+    EXPECT_EQ(layer.last_layer_device, VK_NULL_HANDLE);
+
+    // Device without downstream support: LayerBase::GetDeviceProcAddr centrally gates GetLayerDeviceCommand,
+    // while GetProvidedDeviceCommand still resolves and passes the device handle.
     void* unsupported_device_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x55667788));
     auto unsupported_device = reinterpret_cast<VkDevice>(&unsupported_device_vtable);
     dispatch_table_manager.InitDeviceTable(unsupported_device, [](VkDevice, const char*) -> PFN_vkVoidFunction { return nullptr; });
     EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(unsupported_device, "vkDownstreamExtCmd"), nullptr);
-    EXPECT_EQ(layer.last_device, unsupported_device);
+    EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(unsupported_device, "vkProvidedDevCmd"),
+              HandleTrackingLayer::mock_provided_dev);
+    EXPECT_EQ(layer.last_provided_device, unsupported_device);
 
-    // Device with downstream support: the layer hook is returned.
+    // Device with downstream support: the layer hook is returned and receives supported_device.
     void* supported_device_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(0x99AABBCC));
     auto supported_device = reinterpret_cast<VkDevice>(&supported_device_vtable);
-    static auto mock_downstream_command = reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0xABCDEF03));
     dispatch_table_manager.InitDeviceTable(supported_device, [](VkDevice, const char* function_name) -> PFN_vkVoidFunction {
         return std::strcmp(function_name, "vkDownstreamExtCmd") == 0 ? mock_downstream_command : nullptr;
     });
-    EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(supported_device, "vkDownstreamExtCmd"), HandleTrackingLayer::mock_hook);
-    EXPECT_EQ(layer.last_device, supported_device);
-    EXPECT_EQ(layer.device_hook_calls, 3);
+    EXPECT_EQ(LayerBaseTestPeer::GetDeviceProcAddr(supported_device, "vkDownstreamExtCmd"), HandleTrackingLayer::mock_dev_hook);
+    EXPECT_EQ(layer.last_layer_device, supported_device);
 }
 
 TEST(LayerBaseTest, DestroyNullHandles) {

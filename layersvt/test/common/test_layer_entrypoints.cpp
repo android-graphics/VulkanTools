@@ -92,6 +92,8 @@ class OverriddenEntrypointsTestLayer : public LayerBase {
     VkDevice last_device = VK_NULL_HANDLE;
     VkPhysicalDevice last_physical_device = VK_NULL_HANDLE;
 
+    static inline auto shadow_sentinel = reinterpret_cast<PFN_vkVoidFunction>(static_cast<uintptr_t>(0xBAD0BEEF));
+
    protected:
     PFN_vkVoidFunction GetInstanceProcAddr(VkInstance instance, const char* command_name) override {
         ++override_calls;
@@ -163,6 +165,21 @@ class OverriddenEntrypointsTestLayer : public LayerBase {
         return VK_INCOMPLETE;
     }
 
+    // Attempt to shadow built-in commands via GetProvided*Command and GetLayer*Command;
+    // LayerBase must evaluate built-in Dispatch* thunks before both hook tiers.
+    PFN_vkVoidFunction GetProvidedInstanceCommand(VkInstance, const char* name) override {
+        return std::strcmp(name, "vkCreateInstance") == 0 ? shadow_sentinel : nullptr;
+    }
+    PFN_vkVoidFunction GetProvidedDeviceCommand(VkDevice, const char* name) override {
+        return std::strcmp(name, "vkDestroyDevice") == 0 ? shadow_sentinel : nullptr;
+    }
+    PFN_vkVoidFunction GetLayerInstanceCommand(VkInstance, const char* name) override {
+        return std::strcmp(name, "vkDestroyInstance") == 0 ? shadow_sentinel : nullptr;
+    }
+    PFN_vkVoidFunction GetLayerDeviceCommand(VkDevice, const char* name) override {
+        return std::strcmp(name, "vkGetDeviceProcAddr") == 0 ? shadow_sentinel : nullptr;
+    }
+
    private:
     const LayerManifest* manifest_;
 };
@@ -197,7 +214,8 @@ TEST_F(OverriddenEntrypointsTest, ExportedSymbolsRouteThroughVirtualOverrides) {
     EXPECT_EQ(test_layer_.override_calls, 6);
 }
 
-// Built-in commands queried via GIPA return Dispatch* thunks and invoke the virtual overrides when called.
+// Built-in commands queried via GIPA return Dispatch* thunks (not shadow_sentinel)
+// and invoke the virtual overrides when called.
 TEST_F(OverriddenEntrypointsTest, InstanceProcAddrThunksRouteThroughVirtualOverrides) {
     manifest_.tool_properties = VkPhysicalDeviceToolPropertiesEXT{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TOOL_PROPERTIES_EXT,
@@ -220,11 +238,13 @@ TEST_F(OverriddenEntrypointsTest, InstanceProcAddrThunksRouteThroughVirtualOverr
     auto pfn_create_instance =
         reinterpret_cast<PFN_vkCreateInstance>(::vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
     ASSERT_NE(pfn_create_instance, nullptr);
+    ASSERT_NE(reinterpret_cast<PFN_vkVoidFunction>(pfn_create_instance), OverriddenEntrypointsTestLayer::shadow_sentinel);
     EXPECT_EQ(pfn_create_instance(nullptr, nullptr, nullptr), VK_EVENT_SET);
 
     auto pfn_destroy_instance =
         reinterpret_cast<PFN_vkDestroyInstance>(::vkGetInstanceProcAddr(instance, "vkDestroyInstance"));
     ASSERT_NE(pfn_destroy_instance, nullptr);
+    ASSERT_NE(reinterpret_cast<PFN_vkVoidFunction>(pfn_destroy_instance), OverriddenEntrypointsTestLayer::shadow_sentinel);
     test_layer_.last_instance = VK_NULL_HANDLE;
     pfn_destroy_instance(instance, nullptr);
     EXPECT_EQ(test_layer_.last_instance, instance);
@@ -275,18 +295,21 @@ TEST_F(OverriddenEntrypointsTest, InstanceProcAddrThunksRouteThroughVirtualOverr
     EXPECT_EQ(test_layer_.last_physical_device, physical_device);
 }
 
-// Built-in commands queried via GDPA return Dispatch* thunks and invoke the virtual overrides when called.
+// Built-in commands queried via GDPA return Dispatch* thunks (not shadow_sentinel)
+// and invoke the virtual overrides when called.
 TEST_F(OverriddenEntrypointsTest, DeviceProcAddrThunksRouteThroughVirtualOverrides) {
     auto device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x5678));
 
     auto pfn_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(::vkGetDeviceProcAddr(device, "vkGetDeviceProcAddr"));
     ASSERT_NE(pfn_gdpa, nullptr);
+    ASSERT_NE(reinterpret_cast<PFN_vkVoidFunction>(pfn_gdpa), OverriddenEntrypointsTestLayer::shadow_sentinel);
     test_layer_.last_device = VK_NULL_HANDLE;
     EXPECT_EQ(pfn_gdpa(device, "vkInterceptedGdpaSentinel"), nullptr);
     EXPECT_EQ(test_layer_.last_device, device);
 
     auto pfn_destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(::vkGetDeviceProcAddr(device, "vkDestroyDevice"));
     ASSERT_NE(pfn_destroy_device, nullptr);
+    ASSERT_NE(reinterpret_cast<PFN_vkVoidFunction>(pfn_destroy_device), OverriddenEntrypointsTestLayer::shadow_sentinel);
     test_layer_.last_device = VK_NULL_HANDLE;
     pfn_destroy_device(device, nullptr);
     EXPECT_EQ(test_layer_.last_device, device);

@@ -40,9 +40,10 @@ class LayerBaseTestPeer;
  *   Overridden hooks called concurrently by Vulkan applications must maintain their
  *   own thread safety for layer-specific state.
  * - Command Routing: Built-in lifecycle, proc-addr, and enumeration commands route to
- *   virtual methods on LayerBase via static C ABI thunks; custom commands return function
- *   pointers via GetLayerInstanceCommand and GetLayerDeviceCommand; unhandled commands
- *   route to downstream dispatch tables.
+ *   virtual methods on LayerBase via static C ABI thunks; layer-owned commands return
+ *   unconditionally via GetProvided{Instance,Device}Command; downstream-intercepted
+ *   commands return via GetLayer{Instance,Device}Command and are gated centrally on
+ *   downstream proc-addr availability; unhandled commands forward downstream.
  * - Property Enumeration: Serves layer extensions and tool properties automatically
  *   from GetLayerManifest(), merging layer properties with downstream capabilities.
  * - Lifecycle Hooks: PreCreate* / PostCreate* / PreDestroy* hooks bracket instance and
@@ -205,36 +206,47 @@ class LayerBase {
     virtual VkResult GetPhysicalDeviceToolProperties(VkPhysicalDevice physical_device, uint32_t* tool_count,
                                                      VkPhysicalDeviceToolPropertiesEXT* tool_properties);
 
-    // Layer-specific command intercepts
+    // Layer-provided vs downstream-gated command hooks
 
     /**
-     * Override to intercept instance-level Vulkan commands.
+     * Override to return instance-level Vulkan commands implemented by the layer itself
+     * (e.g. VK_EXT_debug_utils). Evaluated after built-in LayerBase commands and returned
+     * regardless of whether the downstream exposes command_name.
      *
      * instance is VK_NULL_HANDLE for global commands (vkGetInstanceProcAddr(NULL, ...)).
+     */
+    virtual PFN_vkVoidFunction GetProvidedInstanceCommand(VkInstance instance, const char* command_name);
+
+    /**
+     * Override to return device-level Vulkan commands implemented by the layer itself
+     * (e.g. VK_EXT_debug_marker, VK_EXT_debug_utils). Evaluated after built-in LayerBase
+     * commands and returned regardless of whether the downstream exposes command_name.
      *
-     * Returns a function pointer to the hook implementation, or nullptr to fall back
-     * to core Vulkan intercepts (e.g. vkCreateInstance, vkDestroyInstance,
-     * vkCreateDevice) or downstream dispatch.
+     * device is VK_NULL_HANDLE when queried via vkGetInstanceProcAddr.
+     */
+    virtual PFN_vkVoidFunction GetProvidedDeviceCommand(VkDevice device, const char* command_name);
+
+    /**
+     * Override to intercept downstream instance-level Vulkan commands.
      *
-     * When intercepting a downstream extension command, return nullptr if the downstream
-     * vkGetInstanceProcAddr returns nullptr for it. Commands of extensions implemented by
-     * the layer itself may be returned unconditionally.
+     * Evaluated after built-in LayerBase commands and GetProvided*Command. When instance is
+     * non-null, LayerBase::GetInstanceProcAddr gates this hook centrally by requiring the
+     * downstream vkGetInstanceProcAddr(instance, command_name) to return non-null.
+     *
+     * instance is VK_NULL_HANDLE for global commands (vkGetInstanceProcAddr(NULL, ...)).
      */
     virtual PFN_vkVoidFunction GetLayerInstanceCommand(VkInstance instance, const char* command_name);
 
     /**
-     * Override to intercept device-level Vulkan commands.
+     * Override to intercept downstream device-level Vulkan commands.
      *
-     * device is VK_NULL_HANDLE when the command is queried via vkGetInstanceProcAddr.
+     * Evaluated after built-in LayerBase commands and GetProvided*Command. LayerBase gates
+     * this hook centrally: via vkGetInstanceProcAddr(instance, ...) when instance is non-null
+     * by requiring downstream vkGetInstanceProcAddr(instance, command_name) != nullptr, and
+     * via vkGetDeviceProcAddr(device, ...) by requiring downstream
+     * vkGetDeviceProcAddr(device, command_name) != nullptr.
      *
-     * Returns a function pointer to the hook implementation, or nullptr to fall back
-     * to core Vulkan intercepts (e.g. vkDestroyDevice) or downstream dispatch.
-     *
-     * When intercepting a downstream extension command, return nullptr if the downstream
-     * vkGetDeviceProcAddr returns nullptr for it, e.g. when
-     * DispatchDownstreamOr<&VkuDeviceDispatchTable::GetDeviceProcAddr>(nullptr, device, command_name)
-     * is nullptr. Commands of extensions implemented by the layer itself may be returned
-     * unconditionally.
+     * device is VK_NULL_HANDLE when queried via vkGetInstanceProcAddr.
      */
     virtual PFN_vkVoidFunction GetLayerDeviceCommand(VkDevice device, const char* command_name);
 
@@ -286,6 +298,7 @@ class LayerBase {
     [[nodiscard]] static VkuInstanceDispatchTable* GetInstanceDispatchTable(VkInstance instance);
     [[nodiscard]] static VkuInstanceDispatchTable* GetInstanceDispatchTable(VkPhysicalDevice physical_device);
     [[nodiscard]] static VkuDeviceDispatchTable* GetDeviceDispatchTable(const void* object);
+
     // Internal subsystems
     // Managed automatically by LayerBase; derived layers access downstream
     // dispatch via DispatchDownstream instead of querying these tables directly.
@@ -331,8 +344,13 @@ class LayerBase {
         VkPhysicalDevice physical_device, uint32_t* tool_count, VkPhysicalDeviceToolPropertiesEXT* tool_properties,
         PFN_vkGetPhysicalDeviceToolPropertiesEXT downstream_function);
 
-    PFN_vkVoidFunction GetKnownInstanceCommand(VkInstance instance, const char* command_name);
-    PFN_vkVoidFunction GetKnownDeviceCommand(VkDevice device, const char* command_name);
+    PFN_vkVoidFunction GetBuiltInInstanceCommand(const char* command_name) const;
+    static PFN_vkVoidFunction GetBuiltInDeviceCommand(const char* command_name);
+
+    PFN_vkVoidFunction GetUngatedInstanceCommand(VkInstance instance, const char* command_name);
+    PFN_vkVoidFunction GetUngatedDeviceCommand(VkDevice device, const char* command_name);
+
+    PFN_vkVoidFunction GetGlobalInstanceCommand(const char* command_name);
 };
 
 }  // namespace layersvt

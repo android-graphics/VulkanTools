@@ -47,7 +47,7 @@ The `layersvt_common` library provides a modern, thread-safe C++ foundation for 
 ### Key Components
 
 * **`LayerBase`** ([`layer_base.h`](layer_base.h), [`layer_base.cpp`](layer_base.cpp)):
-  Base class employing the **Template Method** design pattern. It provides overridable `protected virtual` built-in command implementations (`GetInstanceProcAddr`, `GetDeviceProcAddr`, `CreateInstance`, `DestroyInstance`, `CreateDevice`, `DestroyDevice`, `EnumerateInstanceLayerProperties`, `EnumerateInstanceExtensionProperties`, `EnumerateDeviceLayerProperties`, `EnumerateDeviceExtensionProperties`, `GetPhysicalDeviceToolProperties`), executes virtual lifecycle and extension/tooling hooks (`ProcessDeviceExtensions`, `ProcessInstanceExtensions`, `ProcessToolProperties`), and delegates custom functions to derived layer overrides.
+  Base class employing the **Template Method** design pattern. It provides overridable `protected virtual` built-in command implementations (`GetInstanceProcAddr`, `GetDeviceProcAddr`, `CreateInstance`, `DestroyInstance`, `CreateDevice`, `DestroyDevice`, `EnumerateInstanceLayerProperties`, `EnumerateInstanceExtensionProperties`, `EnumerateDeviceLayerProperties`, `EnumerateDeviceExtensionProperties`, `GetPhysicalDeviceToolProperties`), executes virtual lifecycle and extension/tooling hooks (`ProcessDeviceExtensions`, `ProcessInstanceExtensions`, `ProcessToolProperties`), exposes layer-implemented commands unconditionally via `GetProvided{Instance,Device}Command`, and centrally gates downstream-intercepted commands (`GetLayer{Instance,Device}Command`) on downstream proc-addr support.
 * **`LayerManifest`** ([`layer_manifest.h`](layer_manifest.h), [`layer_manifest.cpp`](layer_manifest.cpp)):
   Passive declarative data struct describing layer metadata, supported Vulkan versions, advertised instance/device extensions, and tooling properties (`VK_EXT_tooling_info` / `VK_VERSION_1_3`). Downstream Vulkan querying, buffer sizing, and capability merging are managed by `LayerBase`.
 * **`DispatchTableManager`** ([`dispatch_table_manager.h`](dispatch_table_manager.h), [`dispatch_table_manager.cpp`](dispatch_table_manager.cpp)):
@@ -83,8 +83,14 @@ class MyCustomLayer : public LayerBase {
   // Return declarative manifest
   const LayerManifest* GetLayerManifest() const override;
 
-  // Intercept custom or extension commands. The handle is VK_NULL_HANDLE for global
-  // commands and for device commands queried via vkGetInstanceProcAddr.
+  // Commands implemented by the layer itself (returned regardless of downstream support).
+  PFN_vkVoidFunction GetProvidedInstanceCommand(VkInstance instance, const char* command_name) override;
+  PFN_vkVoidFunction GetProvidedDeviceCommand(VkDevice device, const char* command_name) override;
+
+  // Downstream commands intercepted by the layer. LayerBase::GetInstanceProcAddr and
+  // LayerBase::GetDeviceProcAddr gate these centrally on downstream proc-addr availability.
+  // The handle is VK_NULL_HANDLE for global commands and for device commands queried via
+  // vkGetInstanceProcAddr.
   PFN_vkVoidFunction GetLayerInstanceCommand(VkInstance instance, const char* command_name) override;
   PFN_vkVoidFunction GetLayerDeviceCommand(VkDevice device, const char* command_name) override;
 
@@ -175,15 +181,20 @@ const LayerManifest* MyCustomLayer::GetLayerManifest() const {
     return &kManifest;
 }
 
-PFN_vkVoidFunction MyCustomLayer::GetLayerDeviceCommand(VkDevice device, const char* command_name) {
+PFN_vkVoidFunction MyCustomLayer::GetProvidedInstanceCommand(VkInstance /*instance*/, const char* /*command_name*/) {
+    return nullptr;
+}
+
+PFN_vkVoidFunction MyCustomLayer::GetProvidedDeviceCommand(VkDevice /*device*/, const char* /*command_name*/) {
+    // Return commands of extensions implemented completely by this layer (e.g. VK_EXT_custom_extension).
+    return nullptr;
+}
+
+PFN_vkVoidFunction MyCustomLayer::GetLayerDeviceCommand(VkDevice /*device*/, const char* command_name) {
     assert(command_name != nullptr);
-    // vkCmdDraw is core, so the hook is returned unconditionally. For a downstream extension
-    // command, return nullptr when the next layer/driver does not expose it (device is
-    // VK_NULL_HANDLE when queried via vkGetInstanceProcAddr):
-    //   if (device != VK_NULL_HANDLE &&
-    //       DispatchDownstreamOr<&VkuDeviceDispatchTable::GetDeviceProcAddr>(nullptr, device, command_name) == nullptr) {
-    //       return nullptr;
-    //   }
+    // Downstream core and extension hooks can both be returned unconditionally here:
+    // LayerBase::GetInstanceProcAddr and LayerBase::GetDeviceProcAddr automatically gate
+    // GetLayer*Command on whether the next layer/driver exposes command_name.
     if (std::strcmp(command_name, "vkCmdDraw") == 0) {
         return reinterpret_cast<PFN_vkVoidFunction>(Hook_vkCmdDraw);
     }
