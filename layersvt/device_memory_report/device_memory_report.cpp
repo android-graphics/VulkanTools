@@ -32,6 +32,17 @@ VkDeviceSize ClampToAllocation(VkDeviceSize offset, VkDeviceSize size, VkDeviceS
 
 using Event = perfetto::protos::pbzero::VulkanMemoryEvent;
 
+bool IsCreateEvent(VkDeviceMemoryReportEventTypeEXT type) {
+    return type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT || type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT;
+}
+
+bool IsDestroyEvent(VkDeviceMemoryReportEventTypeEXT type) {
+    return type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT || type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT;
+}
+
+// This layer's vkAllocateMemory call in progress on the current thread, if any.
+thread_local DeviceMemoryReport::ScopedAllocateMemoryCall* t_allocate_memory_call = nullptr;
+
 // An event for a VkDeviceMemory allocation (application) or a driver-internal allocation.
 VulkanMemoryEventData AllocationEvent(Event::Operation operation, bool is_driver, uint64_t memory_object_id, VkDeviceSize size,
                                       VkObjectType object_type, uint64_t object_handle, const char* cluster) {
@@ -62,6 +73,12 @@ VulkanMemoryEventData BindingEvent(Event::Operation operation, VkObjectType obje
 }
 
 }  // namespace
+
+DeviceMemoryReport::ScopedAllocateMemoryCall::ScopedAllocateMemoryCall() : previous_(t_allocate_memory_call) {
+    t_allocate_memory_call = this;
+}
+
+DeviceMemoryReport::ScopedAllocateMemoryCall::~ScopedAllocateMemoryCall() { t_allocate_memory_call = previous_; }
 
 DeviceMemoryReport& DeviceMemoryReport::Get() {
     static DeviceMemoryReport instance;
@@ -314,6 +331,14 @@ void DeviceMemoryReport::RemoveAllocationTracking(const AllocationKey& key) {
         EmitVulkanMemoryEvent(BindingEvent(Event::OP_DESTROY_BOUND, suballocation.object_type, suballocation.resource_handle,
                                            key.id, suballocation.size, suballocation.offset, cluster_name));
     }
+    if (allocation.reported_handle.has_value()) {
+        // Only forget the mapping if it still points here: a later allocation that the driver
+        // reported with the same handle replaces it.
+        auto handle_it = app_memory_handles_by_reported_handle_.find(*allocation.reported_handle);
+        if (handle_it != app_memory_handles_by_reported_handle_.end() && handle_it->second == key.id) {
+            app_memory_handles_by_reported_handle_.erase(handle_it);
+        }
+    }
     memory_allocations_.erase(allocation_it);
 }
 
@@ -337,6 +362,7 @@ void DeviceMemoryReport::Reset() {
     device_memory_properties_map_.clear();
     resources_.clear();
     memory_allocations_.clear();
+    app_memory_handles_by_reported_handle_.clear();
 }
 
 void DeviceMemoryReport::ReattributeDriverAllocations(uint64_t object_handle, VkObjectType object_type) {
@@ -424,23 +450,62 @@ void DeviceMemoryReport::ReplayLiveAllocations(uint32_t instance_index) {
 }
 
 void DeviceMemoryReport::OnMemoryReportEvent(const VkDeviceMemoryReportCallbackDataEXT* pCallbackData) {
+    if (pCallbackData->objectType == VK_OBJECT_TYPE_DEVICE_MEMORY && t_allocate_memory_call != nullptr) {
+        auto& held_report = t_allocate_memory_call->report_;
+        if (IsCreateEvent(pCallbackData->type) && !held_report.has_value()) {
+            // Hold the application allocation back until vkAllocateMemory returns the handle this layer
+            // sees for it (see ScopedAllocateMemoryCall).
+            held_report = *pCallbackData;
+            held_report->pNext = nullptr;
+            return;
+        }
+        if (IsDestroyEvent(pCallbackData->type) && held_report.has_value() &&
+            held_report->objectHandle == pCallbackData->objectHandle &&
+            held_report->memoryObjectId == pCallbackData->memoryObjectId) {
+            // The allocation held back was freed within the same call (e.g. a temporary or retried
+            // allocation by the driver or a lower layer), so it is not the one vkAllocateMemory returns.
+            // Neither event was published, so both are dropped.
+            held_report.reset();
+            return;
+        }
+    }
     std::lock_guard<std::mutex> lock(state_mutex_);
+    ProcessMemoryReportEventLocked(*pCallbackData, 0);
+}
+
+void DeviceMemoryReport::ProcessMemoryReportEventLocked(const VkDeviceMemoryReportCallbackDataEXT& data, uint64_t app_handle) {
+    const VkDeviceMemoryReportCallbackDataEXT* pCallbackData = &data;
     // Per the VK_EXT_device_memory_report specification, VkDeviceMemoryReportFlagsEXT is reserved and always 0.
     // Explicit application allocations (vkAllocateMemory / memory imports) report VK_OBJECT_TYPE_DEVICE_MEMORY
-    // with objectHandle set to the VkDeviceMemory handle, which we use as the key for compatibility with Bind*Memory.
+    // with objectHandle set to the driver's VkDeviceMemory handle. They are keyed by the handle this layer
+    // sees, so that Bind*Memory finds them: app_handle when the event was captured in vkAllocateMemory, the
+    // handle recorded for the reported handle for a FREE/UNIMPORT, and otherwise the reported handle.
     // Driver-internal allocations report other objectTypes (or VK_OBJECT_TYPE_UNKNOWN) and a single object
     // (e.g. VkImage) may have multiple distinct memory allocations, so we use memoryObjectId as the key.
     const bool is_driver = pCallbackData->objectType != VK_OBJECT_TYPE_DEVICE_MEMORY;
+    const bool is_create = IsCreateEvent(pCallbackData->type);
+    const bool is_destroy = IsDestroyEvent(pCallbackData->type);
+    const uint64_t reported_handle = pCallbackData->objectHandle;
+    uint64_t app_key_handle = reported_handle;
+    if (!is_driver) {
+        if (is_create) {
+            if (app_handle != 0) app_key_handle = app_handle;
+        } else {
+            auto handle_it = app_memory_handles_by_reported_handle_.find(reported_handle);
+            if (handle_it != app_memory_handles_by_reported_handle_.end()) {
+                app_key_handle = handle_it->second;
+            }
+        }
+    }
     const AllocationKey key = is_driver ? AllocationKey::Driver(pCallbackData->memoryObjectId)
-                                        : AllocationKey::App(pCallbackData->objectHandle);
+                                        : AllocationKey::App(app_key_handle);
 
     std::optional<Event::Operation> operation;
     const char* memory_type = "unbound_memory";
     VkDeviceSize event_size = pCallbackData->size;
     VkObjectType event_object_type = pCallbackData->objectType;
-    uint64_t event_object_handle = pCallbackData->objectHandle;
-    if (pCallbackData->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT ||
-        pCallbackData->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT) {
+    uint64_t event_object_handle = is_driver ? pCallbackData->objectHandle : app_key_handle;
+    if (is_create) {
         // An entry with total_size == 0 is a placeholder created ahead of the allocation (e.g. by
         // SetAllocationMemoryProperties or BindResourceMemory) and must be kept so its mem_flags and
         // bindings carry over. An entry with total_size > 0 is a live allocation for which no
@@ -460,15 +525,25 @@ void DeviceMemoryReport::OnMemoryReportEvent(const VkDeviceMemoryReportCallbackD
         allocation.total_size = pCallbackData->size;
         allocation.is_driver = is_driver;
         allocation.object_type = pCallbackData->objectType;
-        allocation.object_handle = pCallbackData->objectHandle;
+        allocation.object_handle = event_object_handle;
+        if (!is_driver) {
+            // Remember the reported handle when it differs from the key, so that the FREE/UNIMPORT
+            // (which reports it) finds the allocation. A reported handle is only reused after the
+            // allocation it named was freed, so any earlier mapping from it is stale.
+            if (app_key_handle != reported_handle) {
+                app_memory_handles_by_reported_handle_[reported_handle] = app_key_handle;
+                allocation.reported_handle = reported_handle;
+            } else {
+                app_memory_handles_by_reported_handle_.erase(reported_handle);
+            }
+        }
         if (is_driver) {
             // Resolves cluster_name for the CREATE event.
             ResolveDriverCluster(allocation);
         }
         operation = Event::OP_CREATE;
         memory_type = is_driver ? allocation.cluster_name : "unbound_memory";
-    } else if (pCallbackData->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT ||
-               pCallbackData->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT) {
+    } else if (is_destroy) {
         auto allocation_iterator = memory_allocations_.find(key);
         if (allocation_iterator != memory_allocations_.end()) {
             memory_type = is_driver ? allocation_iterator->second.cluster_name : "unbound_memory";
@@ -485,8 +560,7 @@ void DeviceMemoryReport::OnMemoryReportEvent(const VkDeviceMemoryReportCallbackD
                                               event_object_handle, memory_type));
     }
 
-    if (!is_driver && (pCallbackData->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT ||
-                       pCallbackData->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT)) {
+    if (!is_driver && is_create) {
         // Bindings recorded against a placeholder before its size was known are clamped after CREATE,
         // so the corrective DESTROY_BOUND/BIND events follow it in the trace.
         ClampSubAllocationsToAllocation(key);
@@ -502,7 +576,6 @@ void DeviceMemoryReport::OnAllocateMemory(VkDevice device, VkDeviceMemory memory
     std::lock_guard<std::mutex> lock(state_mutex_);
     uint64_t handle = reinterpret_cast<uint64_t>(memory);
     const AllocationKey key = AllocationKey::App(handle);
-    auto& allocation = memory_allocations_[key];
 
     VkMemoryPropertyFlags mem_flags = property_flags;
     if (mem_flags == 0 && memory_type_index != UINT32_MAX) {
@@ -511,8 +584,19 @@ void DeviceMemoryReport::OnAllocateMemory(VkDevice device, VkDeviceMemory memory
             mem_flags = prop_it->second.memoryTypes[memory_type_index].propertyFlags;
         }
     }
-    allocation.mem_flags = mem_flags;
 
+    if (has_callback_map_[device] && t_allocate_memory_call != nullptr && t_allocate_memory_call->report_.has_value()) {
+        // The driver reported this allocation from within vkAllocateMemory: record it under the
+        // handle vkAllocateMemory returned.
+        const VkDeviceMemoryReportCallbackDataEXT report = *t_allocate_memory_call->report_;
+        t_allocate_memory_call->report_.reset();
+        ProcessMemoryReportEventLocked(report, handle);
+        memory_allocations_[key].mem_flags = mem_flags;
+        return;
+    }
+
+    auto& allocation = memory_allocations_[key];
+    allocation.mem_flags = mem_flags;
     if (!has_callback_map_[device]) {
         allocation.total_size = size;
         allocation.is_driver = false;

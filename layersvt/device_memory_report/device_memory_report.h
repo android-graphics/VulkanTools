@@ -19,6 +19,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <string>
 #include <utility>
@@ -143,7 +144,11 @@ class DeviceMemoryReport {
     void SetHasMemoryReportCallback(VkDevice device, bool has_callback);
 
     /**
-     * @brief Handles fallback memory allocation tracking when driver callback is unavailable.
+     * @brief Records an application allocation from vkAllocateMemory.
+     *
+     * When a VK_EXT_device_memory_report callback is active for @p device, consumes the ALLOCATE/IMPORT
+     * callback held back by the current ScopedAllocateMemoryCall (if any) and records it under
+     * @p memory; otherwise, tracks the allocation directly. Either way, records its memory property flags.
      * @param device The Vulkan device handle.
      * @param memory The VkDeviceMemory handle being allocated.
      * @param size The size of the allocation in bytes.
@@ -225,6 +230,33 @@ class DeviceMemoryReport {
     void ReplayLiveAllocations(uint32_t instance_index);
 
     /**
+     * @brief Marks the current thread as inside this layer's vkAllocateMemory.
+     *
+     * Drivers deliver the VK_EXT_device_memory_report ALLOCATE/IMPORT callback for an application
+     * allocation from within vkAllocateMemory, on the calling thread. That callback reports the
+     * driver's own VkDeviceMemory handle, which differs from the one this layer and the application
+     * see when a layer below wraps handles (e.g. the validation layer). While a scope is alive, the
+     * first such callback on the thread is held back, and OnAllocateMemory records it under the
+     * handle the downstream call returned, so that vkBind*Memory finds the allocation. A held-back
+     * callback that OnAllocateMemory does not consume (e.g. because the call failed) is dropped when
+     * the scope ends, and one whose FREE/UNIMPORT arrives within the scope (a temporary allocation)
+     * is dropped with it. Callbacks delivered on other threads, or outside vkAllocateMemory, are keyed
+     * by the reported handle as before.
+     */
+    class ScopedAllocateMemoryCall {
+       public:
+        ScopedAllocateMemoryCall();
+        ~ScopedAllocateMemoryCall();
+        ScopedAllocateMemoryCall(const ScopedAllocateMemoryCall&) = delete;
+        ScopedAllocateMemoryCall& operator=(const ScopedAllocateMemoryCall&) = delete;
+
+       private:
+        friend class DeviceMemoryReport;
+        ScopedAllocateMemoryCall* previous_;
+        std::optional<VkDeviceMemoryReportCallbackDataEXT> report_;
+    };
+
+    /**
      * @brief Handles destruction of a Vulkan object, cleaning up tracked usage state.
      *
      * Handles are only unique within an object type, so @p object_type is required to find the
@@ -268,6 +300,11 @@ class DeviceMemoryReport {
         std::vector<SubAllocation> sub_allocations;
         uint64_t object_handle = 0;
         const char* cluster_name = "unbound_memory";
+        /**
+         * The driver-reported VkDeviceMemory handle of an application allocation keyed by a different
+         * handle (see app_memory_handles_by_reported_handle_).
+         */
+        std::optional<uint64_t> reported_handle;
     };
 
     /**
@@ -331,6 +368,16 @@ class DeviceMemoryReport {
     void ClampSubAllocationsToAllocation(const AllocationKey& key);
 
     /**
+     * @brief Applies a VK_EXT_device_memory_report event. Called while state_mutex_ is held.
+     * @param data The callback data.
+     * @param app_handle For an application ALLOCATE/IMPORT, the VkDeviceMemory handle as seen by
+     * this layer (from vkAllocateMemory), which then keys the allocation instead of the reported
+     * objectHandle, and is remembered for the reported handle so its FREE/UNIMPORT finds it. 0 to
+     * use the reported handle.
+     */
+    void ProcessMemoryReportEventLocked(const VkDeviceMemoryReportCallbackDataEXT& data, uint64_t app_handle);
+
+    /**
      * @brief Sets the cluster of a driver allocation: the usage cluster of the VkBuffer / VkImage it
      * belongs to when that resource is known, otherwise "driver".
      */
@@ -342,7 +389,8 @@ class DeviceMemoryReport {
     void RemoveResourceBinding(const ObjectKey& resource_key, Resource& resource);
 
     /**
-     * @brief Removes all sub-allocations and tracking for a memory slab being freed.
+     * @brief Removes all sub-allocations and tracking for a memory slab being freed, including its
+     * entry in app_memory_handles_by_reported_handle_.
      */
     void RemoveAllocationTracking(const AllocationKey& key);
 
@@ -394,4 +442,14 @@ class DeviceMemoryReport {
      * to its allocation details and sub-allocations.
      */
     std::unordered_map<AllocationKey, MemoryAllocation, AllocationKeyHash> memory_allocations_;
+
+    /**
+     * @brief Maps the driver-reported VkDeviceMemory handle of an application allocation recorded
+     * under a different handle (the one this layer sees, see ScopedAllocateMemoryCall) to that
+     * handle, so that its FREE/UNIMPORT callback, which reports the driver's handle, resolves to the
+     * same allocation. Keyed by the reported handle rather than memoryObjectId, which is shared by
+     * every import of the same external memory and only unique per device. Entries are erased by
+     * RemoveAllocationTracking.
+     */
+    std::unordered_map<uint64_t, uint64_t> app_memory_handles_by_reported_handle_;
 };

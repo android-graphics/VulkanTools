@@ -1251,3 +1251,335 @@ TEST_F(DeviceMemoryReportTests, PlaceholderBindingsAreReplayed) {
         {Event::SOURCE_BUFFER, Event::OP_BIND, memory_handle, buffer_handle, 8192, "geometry_mesh"},
     });
 }
+
+TEST_F(DeviceMemoryReportTests, WrappedDeviceMemoryHandles) {
+    TEST_DESCRIPTION(
+        "Test that application allocations reported by VK_EXT_device_memory_report are keyed by the handle this layer "
+        "sees when a layer below wraps VkDeviceMemory handles, live and in the session-start replay");
+
+    VkDevice device = reinterpret_cast<VkDevice>(0xA501);
+    DeviceMemoryReport::Get().SetHasMemoryReportCallback(device, true);
+    // The driver's handle, as reported in the callback, and the wrapped handle vkAllocateMemory
+    // returns to this layer (and that the application binds with).
+    const uint64_t driver_handle = 0xb4000073c8e00000;
+    const uint64_t wrapped_handle = 0x400000000040;
+    const uint64_t memory_object_id = 0xA601;
+    const uint64_t buffer_handle = 0xA701;
+
+    VkDeviceMemoryReportCallbackDataEXT cb = {};
+    cb.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_REPORT_CALLBACK_DATA_EXT;
+    cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT;
+    cb.memoryObjectId = memory_object_id;
+    cb.size = 65536;
+    cb.objectType = VK_OBJECT_TYPE_DEVICE_MEMORY;
+    cb.objectHandle = driver_handle;
+    {
+        // As in vkAllocateMemory: the driver reports the allocation from within the call.
+        DeviceMemoryReport::ScopedAllocateMemoryCall allocate_call;
+        DeviceMemoryReport::MemoryReportCallback(&cb, nullptr);
+        DeviceMemoryReport::Get().OnAllocateMemory(device, reinterpret_cast<VkDeviceMemory>(wrapped_handle), 65536, 2);
+    }
+    DeviceMemoryReport::Get().OnCreateBuffer(buffer_handle, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 8192);
+    DeviceMemoryReport::Get().OnBindBufferMemory(buffer_handle, wrapped_handle, 4096);
+
+    // One allocation, under the wrapped handle, holding the binding; nothing under the driver's handle.
+    auto allocation = DeviceMemoryReportTestPeer::FindAllocation(wrapped_handle);
+    ASSERT_TRUE(allocation.has_value());
+    EXPECT_EQ(allocation->total_size, 65536u);
+    EXPECT_EQ(allocation->sub_allocations.size(), 1u);
+    EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAllocation(driver_handle).has_value());
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, wrapped_handle, buffer_handle, 8192, "geometry_mesh", 4096},
+    });
+
+    // The replay at session start publishes the allocation and its binding.
+    DeviceMemoryReport::Get().ReplayLiveAllocations(0);
+    ClearVulkanMemoryReplayDoneForTesting(0);
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, wrapped_handle, buffer_handle, 8192, "geometry_mesh", 4096},
+    });
+
+    // The FREE callback reports the driver's handle (possibly on another thread), which resolves
+    // to the same allocation, which is removed with its binding.
+    cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
+    DeviceMemoryReport::MemoryReportCallback(&cb, nullptr);
+    EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAllocation(wrapped_handle).has_value());
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, wrapped_handle, buffer_handle, 8192, "geometry_mesh", 4096},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
+    });
+    // A callback the layer cannot attribute to a vkAllocateMemory call (another thread, or no call in
+    // progress) is still keyed by the reported handle, as before; a binding made with the wrapped
+    // handle then goes to a placeholder whose size is unknown. Its BIND is replayed all the same.
+    cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT;
+    cb.memoryObjectId = memory_object_id + 1;
+    DeviceMemoryReport::MemoryReportCallback(&cb, nullptr);
+    DeviceMemoryReport::Get().OnAllocateMemory(device, reinterpret_cast<VkDeviceMemory>(wrapped_handle), 65536, 2);
+    DeviceMemoryReport::Get().OnBindBufferMemory(buffer_handle, wrapped_handle, 0);
+    EXPECT_TRUE(DeviceMemoryReportTestPeer::FindAllocation(driver_handle).has_value());
+    TakeEvents();
+    DeviceMemoryReport::Get().ReplayLiveAllocations(0);
+    ClearVulkanMemoryReplayDoneForTesting(0);
+    std::vector<VulkanMemoryEventData> replay = TakeEvents();
+    ASSERT_EQ(replay.size(), 2u);
+    const size_t bind_index = replay[0].operation == Event::OP_BIND ? 0 : 1;
+    ExpectEvents({replay[bind_index]}, {
+        {Event::SOURCE_BUFFER, Event::OP_BIND, wrapped_handle, buffer_handle, 8192, "geometry_mesh"},
+    });
+    ExpectEvents({replay[1 - bind_index]}, {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, driver_handle, driver_handle, 65536, "unbound_memory"},
+    });
+}
+
+TEST_F(DeviceMemoryReportTests, AllocateMemoryCallDropsUnconsumedReport) {
+    TEST_DESCRIPTION("Test that a report held back during a failed vkAllocateMemory is dropped");
+
+    VkDeviceMemoryReportCallbackDataEXT cb = {};
+    cb.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_REPORT_CALLBACK_DATA_EXT;
+    cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT;
+    cb.memoryObjectId = 0xA801;
+    cb.size = 4096;
+    cb.objectType = VK_OBJECT_TYPE_DEVICE_MEMORY;
+    cb.objectHandle = 0xA901;
+    {
+        DeviceMemoryReport::ScopedAllocateMemoryCall allocate_call;
+        DeviceMemoryReport::MemoryReportCallback(&cb, nullptr);
+        // vkAllocateMemory failed, so OnAllocateMemory is not called.
+    }
+    EXPECT_TRUE(TakeEvents().empty());
+    EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAllocation(0xA901).has_value());
+
+    // Outside a vkAllocateMemory call, reports are applied directly.
+    DeviceMemoryReport::MemoryReportCallback(&cb, nullptr);
+    EXPECT_EQ(TakeEvents().size(), 1u);
+}
+
+namespace {
+
+VkDeviceMemoryReportCallbackDataEXT MemoryReportData(VkDeviceMemoryReportEventTypeEXT type, uint64_t memory_object_id,
+                                                     VkDeviceSize size, uint64_t object_handle) {
+    VkDeviceMemoryReportCallbackDataEXT cb = {};
+    cb.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_REPORT_CALLBACK_DATA_EXT;
+    cb.type = type;
+    cb.memoryObjectId = memory_object_id;
+    cb.size = size;
+    cb.objectType = VK_OBJECT_TYPE_DEVICE_MEMORY;
+    cb.objectHandle = object_handle;
+    return cb;
+}
+
+// Returns a device with a VK_EXT_device_memory_report callback whose memory type i has flags[i].
+VkDevice DeviceWithMemoryTypes(uint64_t device_handle, const std::vector<VkMemoryPropertyFlags>& flags) {
+    VkDevice device = reinterpret_cast<VkDevice>(device_handle);
+    DeviceMemoryReport::Get().SetHasMemoryReportCallback(device, true);
+    VkPhysicalDeviceMemoryProperties properties = {};
+    properties.memoryTypeCount = static_cast<uint32_t>(flags.size());
+    for (size_t i = 0; i < flags.size(); ++i) properties.memoryTypes[i].propertyFlags = flags[i];
+    DeviceMemoryReport::Get().SetDeviceMemoryProperties(device, properties);
+    return device;
+}
+
+// As in vkAllocateMemory: reports are delivered from within the call, which returns @p returned_handle.
+void AllocateWithinCall(VkDevice device, const std::vector<VkDeviceMemoryReportCallbackDataEXT>& reports,
+                        uint64_t returned_handle, VkDeviceSize size, uint32_t memory_type_index) {
+    DeviceMemoryReport::ScopedAllocateMemoryCall allocate_call;
+    for (const auto& report : reports) DeviceMemoryReport::MemoryReportCallback(&report, nullptr);
+    DeviceMemoryReport::Get().OnAllocateMemory(device, reinterpret_cast<VkDeviceMemory>(returned_handle), size,
+                                               memory_type_index);
+}
+
+}  // namespace
+
+TEST_F(DeviceMemoryReportTests, NestedAllocateMemoryCallsKeepTheirOwnReports) {
+    TEST_DESCRIPTION("Test that a nested vkAllocateMemory scope holds back its own report and restores the outer scope");
+
+    VkDevice device = DeviceWithMemoryTypes(0xC501, {0});
+    const VkDeviceMemoryReportCallbackDataEXT outer_report =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, 0xC601, 4096, 0xC701);
+    const VkDeviceMemoryReportCallbackDataEXT inner_report =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, 0xC602, 8192, 0xC702);
+    const uint64_t outer_handle = 0xC801;
+    const uint64_t inner_handle = 0xC802;
+    {
+        DeviceMemoryReport::ScopedAllocateMemoryCall outer_call;
+        DeviceMemoryReport::MemoryReportCallback(&outer_report, nullptr);
+        AllocateWithinCall(device, {inner_report}, inner_handle, 8192, 0);
+        // The outer report was held back by the outer scope, not taken by the inner one.
+        EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAllocation(outer_handle).has_value());
+        DeviceMemoryReport::Get().OnAllocateMemory(device, reinterpret_cast<VkDeviceMemory>(outer_handle), 4096, 0);
+    }
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, inner_handle, inner_handle, 8192, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, outer_handle, outer_handle, 4096, "unbound_memory"},
+    });
+
+    // Once both scopes have ended, reports are applied directly.
+    const VkDeviceMemoryReportCallbackDataEXT direct_report =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, 0xC603, 1024, 0xC703);
+    DeviceMemoryReport::MemoryReportCallback(&direct_report, nullptr);
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, 0xC703, 0xC703, 1024, "unbound_memory"},
+    });
+}
+
+TEST_F(DeviceMemoryReportTests, WrappedImportsSharingMemoryObjectId) {
+    TEST_DESCRIPTION(
+        "Test that wrapped imports of the same external memory, which share a memoryObjectId, are each resolved by "
+        "their own UNIMPORT");
+
+    VkDevice device = DeviceWithMemoryTypes(0xD501, {0});
+    // Two imports of one AHardwareBuffer: one memoryObjectId, two driver VkDeviceMemory handles,
+    // each wrapped by a layer below.
+    const uint64_t memory_object_id = 0xD601;
+    VkDeviceMemoryReportCallbackDataEXT first =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT, memory_object_id, 65536, 0xD701);
+    VkDeviceMemoryReportCallbackDataEXT second =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT, memory_object_id, 65536, 0xD702);
+    const uint64_t first_handle = 0xD801;
+    const uint64_t second_handle = 0xD802;
+    AllocateWithinCall(device, {first}, first_handle, 65536, 0);
+    AllocateWithinCall(device, {second}, second_handle, 65536, 0);
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, first_handle, first_handle, 65536, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, second_handle, second_handle, 65536, "unbound_memory"},
+    });
+
+    // Unimporting the first leaves the second live.
+    first.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT;
+    DeviceMemoryReport::MemoryReportCallback(&first, nullptr);
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, first_handle, first_handle, 65536, "unbound_memory"},
+    });
+    EXPECT_TRUE(DeviceMemoryReportTestPeer::FindAllocation(second_handle).has_value());
+
+    second.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT;
+    DeviceMemoryReport::MemoryReportCallback(&second, nullptr);
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, second_handle, second_handle, 65536, "unbound_memory"},
+    });
+    EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAppHandleForReportedHandle(0xD701).has_value());
+    EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAppHandleForReportedHandle(0xD702).has_value());
+}
+
+TEST_F(DeviceMemoryReportTests, UnwrappedImportsSharingMemoryObjectId) {
+    TEST_DESCRIPTION("Test that unwrapped imports sharing a memoryObjectId stay keyed by their own handles");
+
+    VkDevice device = DeviceWithMemoryTypes(0xD511, {0});
+    const uint64_t memory_object_id = 0xD611;
+    VkDeviceMemoryReportCallbackDataEXT first =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT, memory_object_id, 4096, 0xD711);
+    VkDeviceMemoryReportCallbackDataEXT second =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT, memory_object_id, 4096, 0xD712);
+    AllocateWithinCall(device, {first}, 0xD711, 4096, 0);
+    AllocateWithinCall(device, {second}, 0xD712, 4096, 0);
+    EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAppHandleForReportedHandle(0xD711).has_value());
+    EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAppHandleForReportedHandle(0xD712).has_value());
+    TakeEvents();
+
+    first.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT;
+    DeviceMemoryReport::MemoryReportCallback(&first, nullptr);
+    second.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT;
+    DeviceMemoryReport::MemoryReportCallback(&second, nullptr);
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, 0xD711, 0xD711, 4096, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, 0xD712, 0xD712, 4096, "unbound_memory"},
+    });
+}
+
+TEST_F(DeviceMemoryReportTests, StaleWrappedAllocationIsRetired) {
+    TEST_DESCRIPTION(
+        "Test that a wrapped handle returned again without a FREE retires the old allocation and its reported-handle "
+        "mapping, and the new allocation takes the new memory type's property flags");
+
+    VkDevice device = DeviceWithMemoryTypes(0xE501, {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT});
+    const uint64_t wrapped_handle = 0xE801;
+    VkDeviceMemoryReportCallbackDataEXT old_report =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, 0xE601, 4096, 0xE701);
+    VkDeviceMemoryReportCallbackDataEXT new_report =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, 0xE602, 65536, 0xE702);
+    AllocateWithinCall(device, {old_report}, wrapped_handle, 4096, 0);
+    // No FREE arrives for the old allocation before the wrapped handle is returned again.
+    AllocateWithinCall(device, {new_report}, wrapped_handle, 65536, 1);
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 4096, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, wrapped_handle, wrapped_handle, 4096, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
+    });
+    EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAppHandleForReportedHandle(0xE701).has_value());
+    EXPECT_EQ(DeviceMemoryReportTestPeer::FindAppHandleForReportedHandle(0xE702), std::optional<uint64_t>(wrapped_handle));
+
+    // A late FREE for the old allocation does not touch the new one.
+    old_report.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
+    DeviceMemoryReport::MemoryReportCallback(&old_report, nullptr);
+    EXPECT_TRUE(TakeEvents().empty());
+    auto allocation = DeviceMemoryReportTestPeer::FindAllocation(wrapped_handle);
+    ASSERT_TRUE(allocation.has_value());
+    EXPECT_EQ(allocation->total_size, 65536u);
+    EXPECT_EQ(allocation->mem_flags, static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+
+    new_report.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
+    DeviceMemoryReport::MemoryReportCallback(&new_report, nullptr);
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
+    });
+}
+
+TEST_F(DeviceMemoryReportTests, ReusedReportedHandleForgetsStaleMapping) {
+    TEST_DESCRIPTION(
+        "Test that an unattributed allocation reported with a driver handle still mapped to a wrapped allocation "
+        "replaces the mapping, so its FREE does not destroy the wrapped allocation");
+
+    VkDevice device = DeviceWithMemoryTypes(0xE511, {0});
+    const uint64_t driver_handle = 0xE711;
+    const uint64_t wrapped_handle = 0xE811;
+    AllocateWithinCall(device, {MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, 0xE611, 4096, driver_handle)},
+                       wrapped_handle, 4096, 0);
+    // The FREE for the wrapped allocation was missed, and the driver reuses its handle for an
+    // allocation reported outside vkAllocateMemory.
+    VkDeviceMemoryReportCallbackDataEXT reused =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, 0xE612, 8192, driver_handle);
+    DeviceMemoryReport::MemoryReportCallback(&reused, nullptr);
+    EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAppHandleForReportedHandle(driver_handle).has_value());
+
+    reused.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
+    DeviceMemoryReport::MemoryReportCallback(&reused, nullptr);
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 4096, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, driver_handle, driver_handle, 8192, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, driver_handle, driver_handle, 8192, "unbound_memory"},
+    });
+    EXPECT_TRUE(DeviceMemoryReportTestPeer::FindAllocation(wrapped_handle).has_value());
+}
+
+TEST_F(DeviceMemoryReportTests, FreeWithinAllocateMemoryDropsHeldReport) {
+    TEST_DESCRIPTION(
+        "Test that an allocation reported and freed within vkAllocateMemory is dropped, and the next one is recorded "
+        "under the returned handle");
+
+    VkDevice device = DeviceWithMemoryTypes(0xF501, {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT});
+    const uint64_t wrapped_handle = 0xF801;
+    VkDeviceMemoryReportCallbackDataEXT temporary =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, 0xF601, 4096, 0xF701);
+    VkDeviceMemoryReportCallbackDataEXT temporary_free = temporary;
+    temporary_free.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
+    VkDeviceMemoryReportCallbackDataEXT returned =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, 0xF602, 65536, 0xF702);
+    AllocateWithinCall(device, {temporary, temporary_free, returned}, wrapped_handle, 65536, 0);
+
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
+    });
+    auto allocation = DeviceMemoryReportTestPeer::FindAllocation(wrapped_handle);
+    ASSERT_TRUE(allocation.has_value());
+    EXPECT_EQ(allocation->mem_flags, static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
+    EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAllocation(0xF701).has_value());
+    EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAllocation(0xF702).has_value());
+
+    returned.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
+    DeviceMemoryReport::MemoryReportCallback(&returned, nullptr);
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
+    });
+}

@@ -85,9 +85,26 @@ VKAPI_ATTR void VKAPI_CALL StubDestroyImage(VkDevice, VkImage image, const VkAll
     g_bound_images.erase(image);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL StubAllocateMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* pMemory) {
+// When set, the stub driver reports its allocations through the VK_EXT_device_memory_report
+// callback from within vkAllocateMemory, as drivers typically do.
+bool g_stub_reports_allocations = false;
+// XORed into the handle the stub driver reports, to simulate a layer below that wraps handles.
+uint64_t g_stub_reported_handle_xor = 0;
+
+VKAPI_ATTR VkResult VKAPI_CALL StubAllocateMemory(VkDevice, const VkMemoryAllocateInfo* pAllocateInfo, const VkAllocationCallbacks*,
+                                                  VkDeviceMemory* pMemory) {
     if (pMemory != nullptr) {
         *pMemory = MakeHandle<VkDeviceMemory>(++g_next_handle);
+        if (g_stub_reports_allocations) {
+            VkDeviceMemoryReportCallbackDataEXT callback_data = {};
+            callback_data.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_REPORT_CALLBACK_DATA_EXT;
+            callback_data.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT;
+            callback_data.memoryObjectId = g_next_handle;
+            callback_data.size = pAllocateInfo->allocationSize;
+            callback_data.objectType = VK_OBJECT_TYPE_DEVICE_MEMORY;
+            callback_data.objectHandle = AsObjectHandle(*pMemory) ^ g_stub_reported_handle_xor;
+            DeviceMemoryReport::MemoryReportCallback(&callback_data, nullptr);
+        }
     }
     return VK_SUCCESS;
 }
@@ -192,6 +209,8 @@ class DeviceMemoryReportDispatchTests : public ::testing::Test {
         g_bound_images.clear();
         g_buffer_bound_at_last_requirements_query = false;
         g_image_bound_at_last_requirements_query = false;
+        g_stub_reports_allocations = false;
+        g_stub_reported_handle_xor = 0;
     }
 
     void TearDown() override {
@@ -449,6 +468,30 @@ TEST_F(DeviceMemoryReportDispatchTests, BindImageMemory2SkipsDisjointImagePlaneB
 
     EXPECT_EQ(g_image_requirements_queries, 0);
     EXPECT_EQ(DeviceMemoryReport::Get().GetRecordedResourceSize(VK_OBJECT_TYPE_IMAGE, AsObjectHandle(image)), 0u);
+}
+
+TEST_F(DeviceMemoryReportDispatchTests, AllocateMemoryKeysReportedAllocationByReturnedHandle) {
+    // A layer below that wraps handles makes the callback report a different VkDeviceMemory handle
+    // from the one vkAllocateMemory returns, which is the one vkBind*Memory then uses.
+    FakeDevice device;
+    DeviceMemoryReport::Get().SetHasMemoryReportCallback(device.handle(), true);
+    g_stub_reports_allocations = true;
+    g_stub_reported_handle_xor = 0xF0000000;
+    g_buffer_requirements_size = 4096;
+
+    VkMemoryAllocateInfo alloc_info = {};
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.allocationSize = 65536;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    ASSERT_EQ(vkAllocateMemory(device.handle(), &alloc_info, nullptr, &memory), VK_SUCCESS);
+    VkBuffer buffer = MakeHandle<VkBuffer>(0xB9001);
+    ASSERT_EQ(vkBindBufferMemory(device.handle(), buffer, memory, 0), VK_SUCCESS);
+
+    auto allocation = DeviceMemoryReportTestPeer::FindAllocation(AsObjectHandle(memory));
+    ASSERT_TRUE(allocation.has_value());
+    EXPECT_EQ(allocation->total_size, 65536u);
+    EXPECT_EQ(allocation->sub_allocations.size(), 1u);
+    EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAllocation(AsObjectHandle(memory) ^ g_stub_reported_handle_xor).has_value());
 }
 
 TEST_F(DeviceMemoryReportDispatchTests, DoesNotProvideDebugNamingEntryPoints) {
