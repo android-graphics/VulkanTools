@@ -166,7 +166,7 @@ TEST_F(DeviceMemoryReportTests, ExtensionProperties) {
     inst_builder.Reset();
 }
 
-TEST_F(DeviceMemoryReportTests, EmitEventsAndSubCounters) {
+TEST_F(DeviceMemoryReportTests, EmitAllocationEvents) {
     TEST_DESCRIPTION("Test calling OnMemoryReportEvent with object types and allocating/freeing memory");
 
     InitializeDeviceMemoryReportPerfetto();
@@ -181,12 +181,10 @@ TEST_F(DeviceMemoryReportTests, EmitEventsAndSubCounters) {
     cb_data.objectHandle = 0x5000;
 
     DeviceMemoryReport::MemoryReportCallback(&cb_data, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.unbound_memory"), 1024u * 1024u);
 
     cb_data.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     cb_data.size = 512 * 1024;
     DeviceMemoryReport::MemoryReportCallback(&cb_data, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.unbound_memory"), 0u);
 
     // VkDeviceMemoryReportFlagsEXT is reserved and always 0; any objectType other than
     // VK_OBJECT_TYPE_DEVICE_MEMORY identifies driver-internal memory.
@@ -195,12 +193,10 @@ TEST_F(DeviceMemoryReportTests, EmitEventsAndSubCounters) {
     cb_data.objectType = VK_OBJECT_TYPE_BUFFER;
     cb_data.size = 2048;
     DeviceMemoryReport::MemoryReportCallback(&cb_data, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 2048u);
 
     // Free the driver allocation
     cb_data.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&cb_data, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 0u);
 
     // Test direct allocate/free fallbacks
     VkDevice dummy_device = reinterpret_cast<VkDevice>(0x1234);
@@ -394,6 +390,8 @@ TEST_F(DeviceMemoryReportTests, MemoryAliasingAndOverlap) {
     uint64_t image_b = 0xD102;
     uint64_t buffer_c = 0xD103;
 
+    // The usage figures below are what consumers derive from the emitted events; the layer itself
+    // only publishes each binding's range.
     // Step 1: Allocate a 10,000-byte continuous physical memory slab (VkDeviceMemory).
     // Initial state: total = 10,000 B, bound = 0 B, unbound_memory = 10,000 B.
     VkDeviceMemoryReportCallbackDataEXT cb_data = {};
@@ -438,7 +436,7 @@ TEST_F(DeviceMemoryReportTests, MemoryAliasingAndOverlap) {
     DeviceMemoryReport::Get().OnDestroyObject(image_a, VK_OBJECT_TYPE_IMAGE);
 
     // Step 6: Free physical memory slab.
-    // - All remaining sub-allocations on this slab are cleaned up and unbound counter is reset.
+    // - All remaining sub-allocations on this slab are removed before the slab itself.
     cb_data.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&cb_data, nullptr);
 
@@ -464,8 +462,6 @@ TEST_F(DeviceMemoryReportTests, BindingsAreClampedToTheirAllocation) {
     TEST_DESCRIPTION("Only the part of a binding that lies within its VkDeviceMemory allocation counts as bound");
 
     InitializeDeviceMemoryReportPerfetto();
-    const std::string unbound_track = "vulkan.mem.app.usage.unbound_memory";
-    const std::string mesh_track = "vulkan.mem.app.usage.geometry_mesh";
 
     VkDeviceMemoryReportCallbackDataEXT cb_data = {};
     cb_data.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_REPORT_CALLBACK_DATA_EXT;
@@ -475,13 +471,10 @@ TEST_F(DeviceMemoryReportTests, BindingsAreClampedToTheirAllocation) {
     cb_data.objectHandle = 0xE001;
     cb_data.size = 16000;
     DeviceMemoryReport::MemoryReportCallback(&cb_data, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes(unbound_track), 16000u);
 
     // [12000, 20000) overhangs the 16,000-byte allocation, so only [12000, 16000) is bound.
     DeviceMemoryReport::Get().OnCreateBuffer(0xE101, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 8000);
     DeviceMemoryReport::Get().OnBindBufferMemory(0xE101, 0xE001, 12000);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes(unbound_track), 12000u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes(mesh_track), 4000u);
     auto first_alloc = DeviceMemoryReportTestPeer::FindAllocation(0xE001);
     ASSERT_TRUE(first_alloc.has_value());
     ASSERT_EQ(first_alloc->sub_allocations.size(), 1u);
@@ -490,8 +483,6 @@ TEST_F(DeviceMemoryReportTests, BindingsAreClampedToTheirAllocation) {
     // [20000, 21000) lies entirely outside the allocation, so nothing more is bound.
     DeviceMemoryReport::Get().OnCreateBuffer(0xE102, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 1000);
     DeviceMemoryReport::Get().OnBindBufferMemory(0xE102, 0xE001, 20000);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes(unbound_track), 12000u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes(mesh_track), 4000u);
     first_alloc = DeviceMemoryReportTestPeer::FindAllocation(0xE001);
     ASSERT_TRUE(first_alloc.has_value());
     EXPECT_EQ(first_alloc->sub_allocations.size(), 1u);
@@ -506,9 +497,7 @@ TEST_F(DeviceMemoryReportTests, BindingsAreClampedToTheirAllocation) {
     cb_data.size = 10000;
     DeviceMemoryReport::MemoryReportCallback(&cb_data, nullptr);
     // 12,000 B from the first allocation plus 10,000 - 2,000 B from the second.
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes(unbound_track), 20000u);
     // 4,000 B from the first allocation plus 2,000 B from the clamped [8000, 10000) binding; [12000, 13000) is dropped.
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes(mesh_track), 6000u);
     auto second_alloc = DeviceMemoryReportTestPeer::FindAllocation(0xE002);
     ASSERT_TRUE(second_alloc.has_value());
     ASSERT_EQ(second_alloc->sub_allocations.size(), 1u);
@@ -598,90 +587,6 @@ TEST_F(DeviceMemoryReportTests, ClusterClassificationFunctions) {
     EXPECT_STREQ(GetImageCluster(0, 0), "general_image");
 }
 
-TEST_F(DeviceMemoryReportTests, StaticCounterTrackLookup) {
-    TEST_DESCRIPTION("Test static counter track lookup and dynamic fallback track creation");
-
-    perfetto::CounterTrack track_staging = GetCounterTrack("vulkan.mem.app.usage.staging_transfer");
-    EXPECT_EQ(track_staging.Serialize().counter().unit(), perfetto::protos::gen::CounterDescriptor::UNIT_SIZE_BYTES);
-    EXPECT_NE(track_staging.uuid, 0u);
-
-    perfetto::CounterTrack track_storage = GetCounterTrack("vulkan.mem.app.usage.compute_storage");
-    EXPECT_EQ(track_storage.Serialize().counter().unit(), perfetto::protos::gen::CounterDescriptor::UNIT_SIZE_BYTES);
-    EXPECT_NE(track_storage.uuid, 0u);
-
-    perfetto::CounterTrack track_unbound = GetCounterTrack("vulkan.mem.driver.usage.driver");
-    EXPECT_EQ(track_unbound.Serialize().counter().unit(), perfetto::protos::gen::CounterDescriptor::UNIT_SIZE_BYTES);
-    EXPECT_NE(track_unbound.uuid, 0u);
-
-    perfetto::CounterTrack dynamic_track = GetCounterTrack("vulkan.mem.app.custom_track");
-    EXPECT_EQ(dynamic_track.Serialize().counter().unit(), perfetto::protos::gen::CounterDescriptor::UNIT_SIZE_BYTES);
-    EXPECT_NE(dynamic_track.uuid, 0u);
-
-    // Re-query the dynamic track to ensure persistent registry returns consistent track
-    perfetto::CounterTrack dynamic_track_again = GetCounterTrack("vulkan.mem.app.custom_track");
-    EXPECT_EQ(dynamic_track.uuid, dynamic_track_again.uuid);
-    EXPECT_EQ(dynamic_track_again.Serialize().counter().unit(), perfetto::protos::gen::CounterDescriptor::UNIT_SIZE_BYTES);
-}
-
-TEST_F(DeviceMemoryReportTests, CounterTracksAreScopedToProcessTrack) {
-    TEST_DESCRIPTION(
-        "Test that counter tracks are parented to the process track, so Perfetto scopes them under the traced "
-        "application instead of emitting them as global tracks");
-
-    InitializeDeviceMemoryReportPerfetto();
-
-    // Perfetto only assigns a process uuid once tracing has been initialized. Tracks created before that (for
-    // example during static initialization) are permanently parented to the null/global track.
-    const uint64_t process_uuid = perfetto::ProcessTrack::Current().uuid;
-    ASSERT_NE(process_uuid, 0u) << "Perfetto tracing was not initialized";
-
-    const char* kTrackNames[] = {
-        "vulkan.mem.app.usage.color_render_target",
-        "vulkan.mem.app.usage.unbound_memory",
-        "vulkan.mem.driver.usage.static_texture",
-        "vulkan.mem.driver.usage.driver",
-        "vulkan.mem.app.usage.brand_new_category",
-    };
-
-    for (const char* name : kTrackNames) {
-        perfetto::CounterTrack track = GetCounterTrack(name);
-
-        EXPECT_NE(track.uuid, 0u) << "track " << name;
-        EXPECT_EQ(track.parent_uuid, process_uuid) << "track " << name << " is not scoped to the process track";
-
-        // The uuid must match what Perfetto derives for a process-scoped track of the same name.
-        EXPECT_EQ(track.uuid, perfetto::CounterTrack(perfetto::DynamicString(name)).uuid) << "track " << name;
-
-        const perfetto::protos::gen::TrackDescriptor descriptor = track.Serialize();
-        EXPECT_EQ(descriptor.uuid(), track.uuid) << "track " << name;
-        EXPECT_EQ(descriptor.parent_uuid(), process_uuid) << "track " << name;
-        EXPECT_EQ(descriptor.counter().unit(), perfetto::protos::gen::CounterDescriptor::UNIT_SIZE_BYTES)
-            << "track " << name;
-    }
-}
-
-TEST_F(DeviceMemoryReportTests, GetCounterTrackInitializesTracing) {
-    TEST_DESCRIPTION("Test that GetCounterTrack initializes Perfetto itself, so tracks always have process context");
-
-    // Force fork+execve so the child starts with an uninitialized process_uuid rather than
-    // inheriting static state already initialized by earlier tests in this binary.
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
-
-    EXPECT_EXIT(
-        {
-            if (perfetto::ProcessTrack::Current().uuid != 0u) {
-                exit(1);
-            }
-            perfetto::CounterTrack track = GetCounterTrack("vulkan.mem.app.usage.general_image");
-            const uint64_t process_uuid = perfetto::ProcessTrack::Current().uuid;
-            if (process_uuid == 0u || track.parent_uuid != process_uuid) {
-                exit(2);
-            }
-            exit(0);
-        },
-        ::testing::ExitedWithCode(0), "");
-}
-
 TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     TEST_DESCRIPTION("Test that application unbound memory is not misclassified when object handle matches an existing resource handle");
 
@@ -705,13 +610,10 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     DeviceMemoryReport::MemoryReportCallback(&driver_callback_data, nullptr);
 
     // Driver allocation with image handle should be attributed to the color_render_target track
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.color_render_target"), 4096u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 0u);
 
     // Clean up driver allocation
     driver_callback_data.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&driver_callback_data, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.color_render_target"), 0u);
 
     // Case 2: Application allocation where VkDeviceMemory handle happens to have the same integer value as shared_handle
     VkDeviceMemoryReportCallbackDataEXT application_callback_data = {};
@@ -725,13 +627,10 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     DeviceMemoryReport::MemoryReportCallback(&application_callback_data, nullptr);
 
     // Application allocation should be classified as unbound_memory, NOT color_render_target
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.unbound_memory"), 8192u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.color_render_target"), 0u);
 
     // Clean up application allocation and resource
     application_callback_data.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&application_callback_data, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.unbound_memory"), 0u);
 
     DeviceMemoryReport::Get().OnDestroyObject(shared_handle, VK_OBJECT_TYPE_IMAGE);
 
@@ -757,13 +656,9 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     DeviceMemoryReport::MemoryReportCallback(&buffer_callback_data, nullptr);
 
     // Prior to OnCreateBuffer, the driver allocation is counted under driver
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 4096u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.geometry_mesh"), 0u);
 
     // When the buffer is created, the allocation is re-attributed to the geometry_mesh cluster
     DeviceMemoryReport::Get().OnCreateBuffer(buffer_handle, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 4096);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 0u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.geometry_mesh"), 4096u);
     auto reattributed_buf_alloc = DeviceMemoryReportTestPeer::FindDriverAllocation(0x8003);
     ASSERT_TRUE(reattributed_buf_alloc.has_value());
     EXPECT_STREQ(reattributed_buf_alloc->cluster_name, "geometry_mesh");
@@ -777,7 +672,6 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     // Clean up
     buffer_callback_data.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&buffer_callback_data, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.geometry_mesh"), 0u);
     DeviceMemoryReport::Get().OnDestroyObject(buffer_handle, VK_OBJECT_TYPE_BUFFER);
 
     // Case 4: Driver allocation arrives before OnCreateImage (tests re-attribution)
@@ -792,19 +686,14 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     image_callback_data.objectHandle = image_handle;
     DeviceMemoryReport::MemoryReportCallback(&image_callback_data, nullptr);
 
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 16384u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.static_texture"), 0u);
 
     DeviceMemoryReport::Get().OnCreateImage(image_handle, VK_IMAGE_USAGE_SAMPLED_BIT);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 0u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.static_texture"), 16384u);
     auto reattributed_img_alloc = DeviceMemoryReportTestPeer::FindDriverAllocation(0x8004);
     ASSERT_TRUE(reattributed_img_alloc.has_value());
     EXPECT_STREQ(reattributed_img_alloc->cluster_name, "static_texture");
 
     image_callback_data.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&image_callback_data, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.static_texture"), 0u);
     DeviceMemoryReport::Get().OnDestroyObject(image_handle, VK_OBJECT_TYPE_IMAGE);
 
     // Case 5: Duplicate ALLOCATE/IMPORT on an existing active key replaces tracking cleanly without leaking bytes
@@ -817,7 +706,6 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     dup_cb.objectType = VK_OBJECT_TYPE_COMMAND_POOL;
     dup_cb.objectHandle = 0xF004;
     DeviceMemoryReport::MemoryReportCallback(&dup_cb, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 4096u);
 
     TakeEvents();
     dup_cb.size = 2048;
@@ -827,11 +715,9 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
         {Event::SOURCE_DRIVER, Event::OP_DESTROY, 0x8005, 0xF004, 4096, "driver", 0, VK_OBJECT_TYPE_COMMAND_POOL},
         {Event::SOURCE_DRIVER, Event::OP_CREATE, 0x8005, 0xF004, 2048, "driver", 0, VK_OBJECT_TYPE_COMMAND_POOL},
     });
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 2048u);
 
     dup_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&dup_cb, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 0u);
 
     // Case 6: Driver-internal allocation with VK_OBJECT_TYPE_UNKNOWN and objectHandle = 0
     VkDeviceMemoryReportCallbackDataEXT unknown_cb = {};
@@ -843,7 +729,6 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     unknown_cb.objectType = VK_OBJECT_TYPE_UNKNOWN;
     unknown_cb.objectHandle = 0;
     DeviceMemoryReport::MemoryReportCallback(&unknown_cb, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 1024u);
     auto unknown_alloc = DeviceMemoryReportTestPeer::FindDriverAllocation(0x8006);
     ASSERT_TRUE(unknown_alloc.has_value());
     EXPECT_TRUE(unknown_alloc->is_driver);
@@ -852,12 +737,12 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
 
     unknown_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&unknown_cb, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 0u);
 
     // Case 7: Driver VK_OBJECT_TYPE_IMAGE allocation whose objectHandle collides with an existing VkBuffer
     // before OnCreateImage must not inherit the buffer's usage cluster.
     uint64_t cross_type_handle = 0xF005;
     DeviceMemoryReport::Get().OnCreateBuffer(cross_type_handle, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 4096);
+    TakeEvents();
     VkDeviceMemoryReportCallbackDataEXT cross_type_cb = {};
     cross_type_cb.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_REPORT_CALLBACK_DATA_EXT;
     cross_type_cb.flags = 0;
@@ -867,12 +752,13 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     cross_type_cb.objectType = VK_OBJECT_TYPE_IMAGE;
     cross_type_cb.objectHandle = cross_type_handle;
     DeviceMemoryReport::MemoryReportCallback(&cross_type_cb, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 2048u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.geometry_mesh"), 0u);
 
     cross_type_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&cross_type_cb, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 0u);
+    std::vector<VulkanMemoryEventData> cross_type_events = TakeEvents();
+    ASSERT_EQ(cross_type_events.size(), 2u);
+    EXPECT_STREQ(cross_type_events[0].cluster, "driver");
+    EXPECT_STREQ(cross_type_events[1].cluster, "driver");
     DeviceMemoryReport::Get().OnDestroyObject(cross_type_handle, VK_OBJECT_TYPE_BUFFER);
 }
 
@@ -896,8 +782,6 @@ TEST_F(DeviceMemoryReportTests, DriverMemoryObjectIdCollidingWithAppHandle) {
 
     DeviceMemoryReport::Get().OnCreateBuffer(buffer_handle, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 4096);
     DeviceMemoryReport::Get().OnBindBufferMemory(buffer_handle, colliding_value, 0);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.geometry_mesh"), 4096u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.unbound_memory"), 4096u);
 
     // Driver allocation whose memoryObjectId equals the live VkDeviceMemory handle.
     VkDeviceMemoryReportCallbackDataEXT driver_cb = {};
@@ -909,9 +793,6 @@ TEST_F(DeviceMemoryReportTests, DriverMemoryObjectIdCollidingWithAppHandle) {
     driver_cb.objectHandle = 0xF103;
     DeviceMemoryReport::MemoryReportCallback(&driver_cb, nullptr);
 
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 1024u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.geometry_mesh"), 4096u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.unbound_memory"), 4096u);
     auto app_alloc = DeviceMemoryReportTestPeer::FindAllocation(colliding_value);
     ASSERT_TRUE(app_alloc.has_value());
     EXPECT_FALSE(app_alloc->is_driver);
@@ -926,17 +807,22 @@ TEST_F(DeviceMemoryReportTests, DriverMemoryObjectIdCollidingWithAppHandle) {
     // Freeing the driver allocation leaves the application allocation intact.
     driver_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&driver_cb, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.driver.usage.driver"), 0u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.geometry_mesh"), 4096u);
     EXPECT_TRUE(DeviceMemoryReportTestPeer::FindAllocation(colliding_value).has_value());
     EXPECT_FALSE(DeviceMemoryReportTestPeer::FindDriverAllocation(colliding_value).has_value());
 
-    // Freeing the application allocation releases its bindings and unbound bytes.
+    // Freeing the application allocation releases its bindings.
     app_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&app_cb, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.geometry_mesh"), 0u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.unbound_memory"), 0u);
     DeviceMemoryReport::Get().OnDestroyObject(buffer_handle, VK_OBJECT_TYPE_BUFFER);
+
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, colliding_value, colliding_value, 8192, "unbound_memory"},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, colliding_value, buffer_handle, 4096, "geometry_mesh"},
+        {Event::SOURCE_DRIVER, Event::OP_CREATE, colliding_value, 0xF103, 1024, "driver", 0, VK_OBJECT_TYPE_COMMAND_POOL},
+        {Event::SOURCE_DRIVER, Event::OP_DESTROY, colliding_value, 0xF103, 1024, "driver", 0, VK_OBJECT_TYPE_COMMAND_POOL},
+        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, colliding_value, buffer_handle, 4096, "geometry_mesh"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, colliding_value, colliding_value, 8192, "unbound_memory"},
+    });
 }
 
 TEST_F(DeviceMemoryReportTests, BufferAndImageWithCollidingHandlesAreTrackedIndependently) {
@@ -974,9 +860,6 @@ TEST_F(DeviceMemoryReportTests, BufferAndImageWithCollidingHandlesAreTrackedInde
     // Binding both into the same block keeps two distinct suballocations.
     DeviceMemoryReport::Get().OnBindBufferMemory(shared_handle, memory_handle, 0);
     DeviceMemoryReport::Get().OnBindImageMemory(shared_handle, memory_handle, 4096);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.geometry_mesh"), 4096u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.static_texture"), 8192u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.unbound_memory"), 4096u);
     auto allocation = DeviceMemoryReportTestPeer::FindAllocation(memory_handle);
     ASSERT_TRUE(allocation.has_value());
     ASSERT_EQ(allocation->sub_allocations.size(), 2u);
@@ -985,9 +868,6 @@ TEST_F(DeviceMemoryReportTests, BufferAndImageWithCollidingHandlesAreTrackedInde
 
     // Destroying the buffer unbinds only the buffer.
     DeviceMemoryReport::Get().OnDestroyObject(shared_handle, VK_OBJECT_TYPE_BUFFER);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.geometry_mesh"), 0u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.static_texture"), 8192u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.unbound_memory"), 8192u);
     EXPECT_FALSE(DeviceMemoryReportTestPeer::FindResource(VK_OBJECT_TYPE_BUFFER, shared_handle).has_value());
     EXPECT_TRUE(DeviceMemoryReportTestPeer::FindResource(VK_OBJECT_TYPE_IMAGE, shared_handle).has_value());
     allocation = DeviceMemoryReportTestPeer::FindAllocation(memory_handle);
@@ -997,13 +877,20 @@ TEST_F(DeviceMemoryReportTests, BufferAndImageWithCollidingHandlesAreTrackedInde
 
     app_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&app_cb, nullptr);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.static_texture"), 0u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.unbound_memory"), 0u);
     DeviceMemoryReport::Get().OnDestroyObject(shared_handle, VK_OBJECT_TYPE_IMAGE);
+
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, memory_handle, memory_handle, 16384, "unbound_memory"},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, memory_handle, shared_handle, 4096, "geometry_mesh"},
+        {Event::SOURCE_IMAGE, Event::OP_BIND, memory_handle, shared_handle, 8192, "static_texture", 4096},
+        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, memory_handle, shared_handle, 4096, "geometry_mesh"},
+        {Event::SOURCE_IMAGE, Event::OP_DESTROY_BOUND, memory_handle, shared_handle, 8192, "static_texture", 4096},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, memory_handle, memory_handle, 16384, "unbound_memory"},
+    });
 }
 
 TEST_F(DeviceMemoryReportTests, MemoryReportSnapshotDump) {
-    TEST_DESCRIPTION("Test the counter dump and the replay of live allocations and bindings when a trace session begins");
+    TEST_DESCRIPTION("Test the replay of live allocations and bindings when a trace session begins");
 
     InitializeDeviceMemoryReportPerfetto();
 
@@ -1034,7 +921,6 @@ TEST_F(DeviceMemoryReportTests, MemoryReportSnapshotDump) {
     ASSERT_TRUE(allocation.has_value());
     EXPECT_EQ(allocation->total_size, 16384u);
     EXPECT_EQ(allocation->sub_allocations.size(), 2u);
-    EXPECT_EQ(allocation->applied_unbound_bytes, 8192u);
 
     // A driver allocation is replayed under its resolved cluster, and a placeholder allocation whose
     // size is not known yet is not replayed.
@@ -1047,8 +933,7 @@ TEST_F(DeviceMemoryReportTests, MemoryReportSnapshotDump) {
     DeviceMemoryReport::Get().SetAllocationMemoryProperties(0xE003, 0);
     TakeEvents();
 
-    // Test dumping the current snapshot of counters, allocations, and suballocations
-    DeviceMemoryReport::Get().DumpCurrentCounters();
+    // Replay the live allocations and bindings, as at the start of a session.
     DeviceMemoryReport::Get().ReplayLiveAllocations(0);
     ClearVulkanMemoryReplayDoneForTesting(0);
 
@@ -1075,7 +960,6 @@ TEST_F(DeviceMemoryReportTests, MemoryReportSnapshotDump) {
     ASSERT_TRUE(post_dump_allocation.has_value());
     EXPECT_EQ(post_dump_allocation->total_size, 16384u);
     EXPECT_EQ(post_dump_allocation->sub_allocations.size(), 2u);
-    EXPECT_EQ(post_dump_allocation->applied_unbound_bytes, 8192u);
 
     // Verify cleanup
     callback_data.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;

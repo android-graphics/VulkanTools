@@ -20,12 +20,6 @@
 #include <vulkan/vulkan.h>
 #include <cstdint>
 #include <functional>
-#include <string_view>
-
-// Define categories used for Perfetto tracing in DeviceMemoryReport layer.
-PERFETTO_DEFINE_CATEGORIES(
-    perfetto::Category("VulkanDeviceMemoryReport").SetDescription("Vulkan Device Memory Report Counters")
-);
 
 /**
  * @brief Name of the Perfetto data source the layer emits VulkanMemoryEvent packets on.
@@ -117,7 +111,5 @@ void SetVulkanMemoryEventHookForTesting(VulkanMemoryEventHook hook);
  * from it as they are between its start and its replay (for testing).
  */
 void ClearVulkanMemoryReplayDoneForTesting(uint32_t instance_index);
-
-perfetto::CounterTrack GetCounterTrack(std::string_view name);
 
 #endif // LAYERSVT_DEVICE_MEMORY_REPORT_PERFETTO_H

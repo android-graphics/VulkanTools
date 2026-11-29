@@ -21,11 +21,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
-
-PERFETTO_TRACK_EVENT_STATIC_STORAGE();
 
 namespace {
 
@@ -192,23 +188,6 @@ void WriteVulkanMemoryEvent(VulkanMemoryTrackerDataSource::TraceContext& ctx, co
     tid->set_int_value(tls.tid);
 }
 
-class DeviceMemoryReportSessionObserver : public perfetto::TrackEventSessionObserver {
-public:
-    DeviceMemoryReportSessionObserver() {
-        // Touch the singleton during observer construction so DeviceMemoryReport
-        // completes construction first and is destroyed after this observer unregisters.
-        (void)DeviceMemoryReport::Get();
-    }
-
-    ~DeviceMemoryReportSessionObserver() override {
-        perfetto::TrackEvent::RemoveSessionObserver(this);
-    }
-
-    void OnStart(const perfetto::DataSourceBase::StartArgs&) override {
-        DeviceMemoryReport::Get().DumpCurrentCounters();
-    }
-};
-
 }  // namespace
 
 void InitializeDeviceMemoryReportPerfetto() {
@@ -217,20 +196,15 @@ void InitializeDeviceMemoryReportPerfetto() {
         // Construct the singleton before registering the data source, so that it is destroyed after
         // the data source can no longer call into it.
         (void)DeviceMemoryReport::Get();
-        static DeviceMemoryReportSessionObserver session_observer;
         perfetto::TracingInitArgs args;
         args.backends = perfetto::kSystemBackend;
         perfetto::Tracing::Initialize(args);
-        perfetto::TrackEvent::Register();
-        perfetto::TrackEvent::AddSessionObserver(&session_observer);
 
+        // A session that is already running when the data source is registered still calls
+        // OnSetup / OnStart, which replays the live allocations.
         perfetto::DataSourceDescriptor descriptor;
         descriptor.set_name(kVulkanMemoryTrackerDataSourceName);
         VulkanMemoryTrackerDataSource::Register(descriptor);
-
-        if (TRACE_EVENT_CATEGORY_ENABLED("VulkanDeviceMemoryReport")) {
-            DeviceMemoryReport::Get().DumpCurrentCounters();
-        }
     });
 }
 
@@ -275,27 +249,4 @@ void SetVulkanMemoryEventHookForTesting(VulkanMemoryEventHook hook) {
     g_event_hook_installed.store(false, std::memory_order_relaxed);
     EventHook() = std::move(hook);
     g_event_hook_installed.store(static_cast<bool>(EventHook()), std::memory_order_relaxed);
-}
-
-perfetto::CounterTrack GetCounterTrack(std::string_view name) {
-    static std::mutex tracks_mutex;
-    // Declare track_names first so LIFO static destruction destroys tracks before the strings it views.
-    static std::unordered_set<std::string> track_names;
-    static std::unordered_map<std::string_view, perfetto::CounterTrack> tracks;
-    std::lock_guard<std::mutex> lock(tracks_mutex);
-
-    auto it = tracks.find(name);
-    if (it != tracks.end()) {
-        return it->second;
-    }
-
-    // CounterTrack captures ProcessTrack::Current().uuid at construction time; ensure tracing is
-    // initialized before constructing the first track so it isn't parented to the null/global track.
-    InitializeDeviceMemoryReportPerfetto();
-
-    auto name_it = track_names.emplace(name).first;
-    perfetto::CounterTrack track = perfetto::CounterTrack(perfetto::DynamicString(*name_it))
-        .set_unit(perfetto::CounterTrack::Unit::UNIT_SIZE_BYTES);
-    tracks.emplace(*name_it, track);
-    return track;
 }

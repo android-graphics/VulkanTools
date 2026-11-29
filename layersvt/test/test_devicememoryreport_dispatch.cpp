@@ -276,6 +276,11 @@ TEST_F(DeviceMemoryReportDispatchTests, CreateImageSkipsMemoryRequirementsForAnd
 
     // Once the AHardwareBuffer memory is bound, the post-bind size is queried and clamped to the
     // imported VkDeviceMemory allocation size.
+    std::vector<VulkanMemoryEventData> events;
+    SetVulkanMemoryEventHookForTesting([&events](const VulkanMemoryEventData& event) {
+        if (event.operation == perfetto::protos::pbzero::VulkanMemoryEvent::OP_BIND) events.push_back(event);
+    });
+
     VkMemoryAllocateInfo alloc_info = {};
     alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     alloc_info.allocationSize = 10592256;
@@ -290,8 +295,10 @@ TEST_F(DeviceMemoryReportDispatchTests, CreateImageSkipsMemoryRequirementsForAnd
     EXPECT_EQ(vkBindImageMemory2(device.handle(), 1, &bind_info), VK_SUCCESS);
     EXPECT_EQ(g_image_requirements_queries, 1);
     EXPECT_TRUE(g_image_bound_at_last_requirements_query);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.color_render_target"), 10592256u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.unbound_memory"), 0u);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].object_handle, AsObjectHandle(image));
+    EXPECT_EQ(events[0].memory_size, 10592256u);
+    EXPECT_STREQ(events[0].cluster, "color_render_target");
 
     // Also verify the Vulkan 1.0 vkBindImageMemory path queries requirements only after binding.
     VkImage image_v1 = VK_NULL_HANDLE;
@@ -304,8 +311,10 @@ TEST_F(DeviceMemoryReportDispatchTests, CreateImageSkipsMemoryRequirementsForAnd
     EXPECT_EQ(vkBindImageMemory(device.handle(), image_v1, memory_v1, 0), VK_SUCCESS);
     EXPECT_EQ(g_image_requirements_queries, 2);
     EXPECT_TRUE(g_image_bound_at_last_requirements_query);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.color_render_target"), 2u * 10592256u);
-    EXPECT_EQ(DeviceMemoryReport::Get().GetUsageCounterBytes("vulkan.mem.app.usage.unbound_memory"), 0u);
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_EQ(events[1].object_handle, AsObjectHandle(image_v1));
+    EXPECT_EQ(events[1].memory_size, 10592256u);
+    SetVulkanMemoryEventHookForTesting({});
 
     vkDestroyImage(device.handle(), image_v1, nullptr);
     vkFreeMemory(device.handle(), memory_v1, nullptr);

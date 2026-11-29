@@ -56,10 +56,8 @@ const char* GetImageCluster(VkImageUsageFlags usage, VkMemoryPropertyFlags memFl
  * handled by this layer; VK_LAYER_GOOGLE_DebugMarker publishes them.
  *
  * What is emitted:
- * Usage counters (vulkan.mem.app.usage.<cluster> and vulkan.mem.driver.usage.<cluster>) under the
- * "VulkanDeviceMemoryReport" track event category, and one VulkanMemoryEvent TracePacket per
- * memory event on the "vulkan.memory_tracker" data source (see VulkanMemoryEventData in
- * device_memory_report_perfetto.h for the encoding):
+ * One VulkanMemoryEvent TracePacket per memory event on the "vulkan.memory_tracker" data source
+ * (see VulkanMemoryEventData in device_memory_report_perfetto.h for the encoding):
  * - SOURCE_DEVICE_MEMORY: an application VkDeviceMemory. OP_CREATE on allocate or import,
  *   OP_DESTROY on free or unimport. Cluster "unbound_memory".
  * - SOURCE_BUFFER / SOURCE_IMAGE: a buffer or image bound into a VkDeviceMemory (device_memory).
@@ -73,6 +71,12 @@ const char* GetImageCluster(VkImageUsageFlags usage, VkMemoryPropertyFlags memFl
  *   OP_CREATE (new cluster).
  * When a session starts, OP_CREATE is replayed for every live allocation, each followed by OP_BIND
  * for its live bindings, all with the same timestamp.
+ *
+ * The layer emits no counters and no object names. Consumers derive per-cluster usage from the
+ * events: application usage per cluster is the sum of the live bindings' sizes, unbound application
+ * memory is each live VkDeviceMemory's size minus the size of the union of its live bindings'
+ * ranges, and driver usage per cluster is the sum of the live driver allocations' sizes. Object
+ * names come from VK_LAYER_GOOGLE_DebugMarker.
  *
  * This class is a singleton and provides thread-safe access to its state.
  */
@@ -193,13 +197,6 @@ class DeviceMemoryReport {
     void Reset();
 
     /**
-     * @brief Retrieves the current total memory bytes recorded on a usage track (for testing).
-     * @param track The full usage track name (e.g. "vulkan.mem.app.usage.unbound_memory").
-     * @return Number of bytes currently recorded on the track, or 0 if the track has no counter.
-     */
-    uint64_t GetUsageCounterBytes(const std::string& track);
-
-    /**
      * @brief Tracks creation of a Vulkan image and its usage flags.
      * @param image_handle The 64-bit handle of the Vulkan image.
      * @param usage Usage flags for the created image.
@@ -215,19 +212,12 @@ class DeviceMemoryReport {
     void OnCreateBuffer(uint64_t buffer_handle, VkBufferUsageFlags usage, VkDeviceSize size);
 
     /**
-     * @brief Writes the current values of the usage counters to Perfetto.
-     * Invoked when a new track event session starts. Acquires counter_mutex_,
-     * so it must not be called while that lock is held.
-     */
-    void DumpCurrentCounters();
-
-    /**
      * @brief Session-start replay for a vulkan.memory_tracker data source instance.
      *
      * Emits, to that instance only, OP_CREATE for every live allocation with a known size, each
      * followed by OP_BIND for each of its live bindings, all with one timestamp taken at the start of
      * the replay. Live events are held back from the instance until the replay is done. Invoked from
-     * the data source's OnStart. Acquires counter_mutex_, so it must not be called while that lock
+     * the data source's OnStart. Acquires state_mutex_, so it must not be called while that lock
      * is held.
      *
      * @param instance_index The data source instance index (StartArgs::internal_instance_index).
@@ -256,7 +246,6 @@ class DeviceMemoryReport {
         uint64_t resource_handle;  /**< Handle of the bound Vulkan resource (buffer or image). */
         VkDeviceSize offset;       /**< Offset in bytes within the physical memory allocation where the resource is bound. */
         VkDeviceSize size;         /**< Size in bytes of the sub-allocated resource. */
-        std::string usage_track;   /**< Name of the memory usage trace counter category for this sub-allocation. */
     };
 
     /**
@@ -273,12 +262,10 @@ class DeviceMemoryReport {
      */
     struct MemoryAllocation {
         VkDeviceSize total_size = 0;
-        VkDeviceSize applied_unbound_bytes = 0;
         bool is_driver = false;
         VkObjectType object_type = VK_OBJECT_TYPE_UNKNOWN;
         VkMemoryPropertyFlags mem_flags = 0;
         std::vector<SubAllocation> sub_allocations;
-        std::string unbound_usage_track;
         uint64_t object_handle = 0;
         const char* cluster_name = "unbound_memory";
     };
@@ -331,7 +318,7 @@ class DeviceMemoryReport {
     void BindResourceMemory(VkObjectType object_type, uint64_t resource_handle, uint64_t memory_handle, VkDeviceSize memory_offset);
 
     /**
-     * @brief Records a binding of an already-unbound resource; caller must hold counter_mutex_.
+     * @brief Records a binding of an already-unbound resource; caller must hold state_mutex_.
      * The bound size is clamped to the allocation when its size is known, and a binding that lies
      * entirely outside the allocation is dropped.
      */
@@ -339,21 +326,20 @@ class DeviceMemoryReport {
 
     /**
      * @brief Re-binds sub-allocations recorded against a placeholder (before total_size was known)
-     * that extend past the allocation, so their sizes, counters, and trace events are clamped to it.
+     * that extend past the allocation, so their sizes and trace events are clamped to it.
      */
     void ClampSubAllocationsToAllocation(const AllocationKey& key);
 
     /**
-     * @brief Updates unbound memory category counter for a physical memory slab.
-     * Unbound memory is allocated device memory not currently bound to any active resource (e.g. buffer or image).
+     * @brief Sets the cluster of a driver allocation: the usage cluster of the VkBuffer / VkImage it
+     * belongs to when that resource is known, otherwise "driver".
      */
-    void UpdateAllocationUnboundCounter(const AllocationKey& key);
+    void ResolveDriverCluster(MemoryAllocation& allocation);
 
     /**
      * @brief Removes a sub-allocation of a resource from a physical memory slab if bound.
-     * @param update_unbound_counter Whether to recompute the slab's unbound counter afterwards.
      */
-    void RemoveResourceBinding(const ObjectKey& resource_key, Resource& resource, bool update_unbound_counter = true);
+    void RemoveResourceBinding(const ObjectKey& resource_key, Resource& resource);
 
     /**
      * @brief Removes all sub-allocations and tracking for a memory slab being freed.
@@ -368,19 +354,9 @@ class DeviceMemoryReport {
      * known, each matching allocation is moved to its resource cluster. When the cluster changes,
      * a DESTROY event for the old cluster followed by a CREATE event for the new cluster is
      * emitted so trace consumers can keep per-cluster accounting consistent.
-     * Called while counter_mutex_ is held.
+     * Called while state_mutex_ is held.
      */
     void ReattributeDriverAllocations(uint64_t object_handle, VkObjectType object_type);
-
-    /**
-     * @brief Increments trace counter for a memory track.
-     */
-    void AddCounterBytes(const std::string& track, uint64_t size);
-
-    /**
-     * @brief Decrements trace counter for a memory track with underflow protection.
-     */
-    void SubtractCounterBytes(const std::string& track, uint64_t size);
 
     /**
      * @brief Mutex protecting access to the physical device to instance mapping table.
@@ -393,9 +369,10 @@ class DeviceMemoryReport {
     std::unordered_map<VkPhysicalDevice, VkInstance> vk_instance_map_;
 
     /**
-     * @brief Mutex protecting access to memory tracking tables and counter states.
+     * @brief Mutex protecting access to the memory tracking tables. Held while emitting events, so
+     * that events are emitted in the order of the state changes they describe.
      */
-    std::mutex counter_mutex_;
+    std::mutex state_mutex_;
 
     /**
      * @brief Maps a Vulkan device handle to a boolean indicating if driver memory report callback is active.
@@ -417,9 +394,4 @@ class DeviceMemoryReport {
      * to its allocation details and sub-allocations.
      */
     std::unordered_map<AllocationKey, MemoryAllocation, AllocationKeyHash> memory_allocations_;
-
-    /**
-     * @brief Maps a usage track name to its current total memory usage in bytes.
-     */
-    std::unordered_map<std::string, uint64_t> usage_memory_bytes_;
 };
