@@ -279,23 +279,6 @@ void EmitAllocationTraceEvent(const AllocationTraceEvent& event) {
                         "memory_type", event.memory_type);
 }
 
-/**
- * @brief Writes one object name to the trace, for consumers to join onto memory events by handle.
- *
- * Emits a "VulkanObjectName" instant event under the "VulkanDeviceMemoryReport" category with
- * three debug annotations:
- *   - "object_type" (int32_t): the VkObjectType value of the named object.
- *   - "object_handle" (uint64_t): the raw Vulkan handle of the object.
- *   - "object_name" (string): the debug name assigned to the object, or an empty string when a
- *     previously assigned name has been cleared.
- */
-void EmitDebugObjectName(VkObjectType object_type, uint64_t object_handle, std::string_view name) {
-    TRACE_EVENT_INSTANT("VulkanDeviceMemoryReport", "VulkanObjectName",
-                        "object_type", static_cast<int32_t>(object_type),
-                        "object_handle", object_handle,
-                        "object_name", name);
-}
-
 }  // namespace
 
 void DeviceMemoryReport::RemoveResourceBinding(const ObjectKey& resource_key, Resource& resource, bool update_unbound_counter) {
@@ -486,7 +469,6 @@ void DeviceMemoryReport::Reset() {
     resources_.clear();
     memory_allocations_.clear();
     usage_memory_bytes_.clear();
-    debug_object_names_.clear();
 }
 
 void DeviceMemoryReport::ReattributeDriverAllocations(uint64_t object_handle, VkObjectType object_type) {
@@ -550,73 +532,6 @@ void DeviceMemoryReport::OnDestroyObject(uint64_t object_handle, VkObjectType ob
         RemoveResourceBinding(res_it->first, res_it->second);
         resources_.erase(res_it);
     }
-    if (debug_object_names_.erase(std::make_pair(object_type, object_handle)) > 0) {
-        EmitDebugObjectName(object_type, object_handle, "");
-    }
-}
-
-void DeviceMemoryReport::SetDebugObjectName(VkObjectType object_type, uint64_t object_handle, const char* name) {
-    // Other types would be trace volume that nothing reads; VK_LAYER_GOOGLE_DebugMarker names them
-    // all for consumers that need it.
-    switch (object_type) {
-        case VK_OBJECT_TYPE_BUFFER:
-        case VK_OBJECT_TYPE_IMAGE:
-        case VK_OBJECT_TYPE_DEVICE_MEMORY:
-            break;
-        default:
-            return;
-    }
-
-    // A null or empty name clears the name, and the clear still has to be published. A view, not a
-    // string: the overwhelmingly common call is an application re-applying a name that has not
-    // changed, some do it every frame, and that path must not allocate.
-    const std::string_view new_name = name ? std::string_view(name) : std::string_view();
-    const auto key = std::make_pair(object_type, object_handle);
-
-    std::lock_guard<std::mutex> lock(counter_mutex_);
-
-    auto existing = debug_object_names_.find(key);
-    if (existing == debug_object_names_.end()) {
-        // Nothing stored and nothing to store: no state change to publish.
-        if (new_name.empty()) return;
-        debug_object_names_.emplace(key, new_name);
-    } else if (existing->second == new_name) {
-        // Applications re-apply the same name routinely, so only a change is worth publishing.
-        return;
-    } else if (new_name.empty()) {
-        debug_object_names_.erase(existing);
-    } else {
-        // Assigning in place reuses the capacity already allocated for the previous name.
-        existing->second.assign(new_name);
-    }
-    EmitDebugObjectName(object_type, object_handle, new_name);
-}
-
-void DeviceMemoryReport::SetDebugObjectName(VkDebugReportObjectTypeEXT object_type, uint64_t object_handle, const char* name) {
-    // VK_EXT_debug_marker names objects with the legacy VkDebugReportObjectTypeEXT enum. Only the
-    // types this layer attributes memory to are mapped.
-    VkObjectType mapped_type = VK_OBJECT_TYPE_UNKNOWN;
-    switch (object_type) {
-        case VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT:
-            mapped_type = VK_OBJECT_TYPE_BUFFER;
-            break;
-        case VK_DEBUG_REPORT_OBJECT_TYPE_IMAGE_EXT:
-            mapped_type = VK_OBJECT_TYPE_IMAGE;
-            break;
-        case VK_DEBUG_REPORT_OBJECT_TYPE_DEVICE_MEMORY_EXT:
-            mapped_type = VK_OBJECT_TYPE_DEVICE_MEMORY;
-            break;
-        default:
-            return;
-    }
-    SetDebugObjectName(mapped_type, object_handle, name);
-}
-
-void DeviceMemoryReport::EmitAllDebugObjectNames() {
-    for (const auto& [key, name] : debug_object_names_) {
-        const auto& [object_type, object_handle] = key;
-        EmitDebugObjectName(object_type, object_handle, name);
-    }
 }
 
 void DeviceMemoryReport::DumpCurrentCountersAndAllocations() {
@@ -663,11 +578,6 @@ void DeviceMemoryReport::DumpCurrentCountersAndAllocations() {
             });
         }
     }
-
-    // Names are replayed after the allocations for the same reason they are replayed at all: a
-    // session that attaches mid-run never saw the naming calls, and a name with no allocation to
-    // attach to is meaningless.
-    EmitAllDebugObjectNames();
 }
 
 void DeviceMemoryReport::OnMemoryReportEvent(const VkDeviceMemoryReportCallbackDataEXT* pCallbackData) {
@@ -711,10 +621,6 @@ void DeviceMemoryReport::OnMemoryReportEvent(const VkDeviceMemoryReportCallbackD
                 .object_handle = stale_object_handle,
                 .memory_type = stale_memory_type,
             });
-            if (!is_driver &&
-                debug_object_names_.erase(std::make_pair(VK_OBJECT_TYPE_DEVICE_MEMORY, key.id)) > 0) {
-                EmitDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, key.id, "");
-            }
         }
         auto& allocation = memory_allocations_[key];
         allocation.total_size = pCallbackData->size;
@@ -759,13 +665,6 @@ void DeviceMemoryReport::OnMemoryReportEvent(const VkDeviceMemoryReportCallbackD
         // so the corrective DESTROY/BIND events follow it in the trace.
         ClampSubAllocationsToAllocation(key);
         UpdateAllocationUnboundCounter(key);
-    }
-
-    const bool is_free = pCallbackData->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT ||
-                         pCallbackData->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT;
-    if (is_free && !is_driver &&
-        debug_object_names_.erase(std::make_pair(VK_OBJECT_TYPE_DEVICE_MEMORY, key.id)) > 0) {
-        EmitDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, key.id, "");
     }
 }
 
@@ -838,8 +737,5 @@ void DeviceMemoryReport::OnFreeMemory(VkDevice device, VkDeviceMemory memory) {
             .object_handle = handle,
             .memory_type = "unbound_memory",
         });
-    }
-    if (debug_object_names_.erase(std::make_pair(VK_OBJECT_TYPE_DEVICE_MEMORY, handle)) > 0) {
-        EmitDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, handle, "");
     }
 }

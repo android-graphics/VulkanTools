@@ -47,13 +47,6 @@ class DeviceMemoryReportTestPeer {
         return it->second;
     }
 
-    static std::string GetDebugObjectName(VkObjectType object_type, uint64_t object_handle) {
-        auto& report = DeviceMemoryReport::Get();
-        std::lock_guard<std::mutex> lock(report.counter_mutex_);
-        auto it = report.debug_object_names_.find(std::make_pair(object_type, object_handle));
-        return it != report.debug_object_names_.end() ? it->second : std::string();
-    }
-
    private:
     static std::optional<DeviceMemoryReport::MemoryAllocation> FindAllocationByKey(const DeviceMemoryReport::AllocationKey& key) {
         auto& report = DeviceMemoryReport::Get();

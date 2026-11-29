@@ -84,19 +84,11 @@ TEST_F(DeviceMemoryReportTests, ExtensionProperties) {
     VkInstance instance = inst_builder.GetInstance();
     EXPECT_NE(instance, VK_NULL_HANDLE);
 
-    // Test instance extension properties advertised by the layer
+    // The layer provides no instance extensions. Debug object names come from
+    // VK_LAYER_GOOGLE_DebugMarker, so VK_EXT_debug_utils is not advertised here.
     uint32_t inst_ext_count = 0;
     EXPECT_EQ(vkEnumerateInstanceExtensionProperties(kLayerName, &inst_ext_count, nullptr), VK_SUCCESS);
-    EXPECT_EQ(inst_ext_count, 1u);
-    std::vector<VkExtensionProperties> inst_exts(inst_ext_count);
-    EXPECT_EQ(vkEnumerateInstanceExtensionProperties(kLayerName, &inst_ext_count, inst_exts.data()), VK_SUCCESS);
-    bool found_debug_utils = false;
-    for (const auto& ext : inst_exts) {
-        if (strcmp(ext.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0) {
-            found_debug_utils = true;
-        }
-    }
-    EXPECT_TRUE(found_debug_utils);
+    EXPECT_EQ(inst_ext_count, 0u);
 
     VkPhysicalDevice phys_dev = VK_NULL_HANDLE;
     inst_builder.GetPhysicalDevice(&phys_dev);
@@ -104,7 +96,7 @@ TEST_F(DeviceMemoryReportTests, ExtensionProperties) {
         // Test device extension properties advertised by the layer
         uint32_t dev_ext_count = 0;
         EXPECT_EQ(vkEnumerateDeviceExtensionProperties(phys_dev, kLayerName, &dev_ext_count, nullptr), VK_SUCCESS);
-        EXPECT_GE(dev_ext_count, 2u);
+        EXPECT_EQ(dev_ext_count, 1u);
         std::vector<VkExtensionProperties> dev_exts(dev_ext_count);
         EXPECT_EQ(vkEnumerateDeviceExtensionProperties(phys_dev, kLayerName, &dev_ext_count, dev_exts.data()), VK_SUCCESS);
         bool found_mem_report = false;
@@ -117,7 +109,7 @@ TEST_F(DeviceMemoryReportTests, ExtensionProperties) {
             }
         }
         EXPECT_TRUE(found_mem_report);
-        EXPECT_TRUE(found_debug_marker);
+        EXPECT_FALSE(found_debug_marker);
     }
 
     inst_builder.Reset();
@@ -926,202 +918,4 @@ TEST_F(DeviceMemoryReportTests, MemoryReportSnapshotDump) {
     EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAllocation(memory_handle).has_value());
     EXPECT_FALSE(DeviceMemoryReportTestPeer::FindResource(VK_OBJECT_TYPE_BUFFER, buffer_handle).has_value());
     EXPECT_FALSE(DeviceMemoryReportTestPeer::FindResource(VK_OBJECT_TYPE_IMAGE, image_handle).has_value());
-}
-
-
-TEST_F(DeviceMemoryReportTests, DebugObjectNames) {
-    TEST_DESCRIPTION("Test that object names are recorded for the object types the layer attributes memory to");
-
-    InitializeDeviceMemoryReportPerfetto();
-
-    const uint64_t buffer_handle = 0xE001;
-    const uint64_t image_handle = 0xE002;
-    const uint64_t memory_handle = 0xE003;
-
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle, "vertex_buffer");
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_IMAGE, image_handle, "albedo_texture");
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, memory_handle, "scene_heap");
-
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle), "vertex_buffer");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_IMAGE, image_handle), "albedo_texture");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, memory_handle), "scene_heap");
-
-    // Handles are only unique within an object type, so the same handle can carry a different name
-    // for a different type.
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_IMAGE, buffer_handle, "shadow_map");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle), "vertex_buffer");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_IMAGE, buffer_handle), "shadow_map");
-
-    // Renaming replaces the stored name.
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle, "index_buffer");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle), "index_buffer");
-
-    // Re-applying the same name preserves state and suppresses a duplicate trace emission (the
-    // TRACE_EVENT_INSTANT output is consumed by Perfetto and cannot be counted directly here).
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle, "index_buffer");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle), "index_buffer");
-
-    // A null name clears the name rather than recording a placeholder, and clearing an already
-    // unnamed object is a no-op.
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle, nullptr);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle), "");
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle, "");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle), "");
-
-    // Object types the memory view cannot attribute memory to are not tracked at all.
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_PIPELINE, 0xE004, "lighting_pipeline");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_PIPELINE, 0xE004), "");
-
-    // Unnamed objects report no name.
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, 0xE005), "");
-}
-
-TEST_F(DeviceMemoryReportTests, DebugObjectNamesSurviveSnapshotDump) {
-    TEST_DESCRIPTION("Test that a snapshot dump replays object names for sessions that attach late");
-
-    InitializeDeviceMemoryReportPerfetto();
-
-    const uint64_t buffer_handle = 0xE101;
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle, "persistent_buffer");
-
-    DeviceMemoryReport::Get().DumpCurrentCountersAndAllocations();
-
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle), "persistent_buffer");
-}
-
-TEST_F(DeviceMemoryReportTests, DebugObjectNamesDestroyedOnObjectDestroy) {
-    TEST_DESCRIPTION("Test that debug names are cleared when objects are destroyed or freed");
-
-    InitializeDeviceMemoryReportPerfetto();
-
-    const uint64_t buffer_handle = 0xE201;
-    const uint64_t image_handle = 0xE202;
-    const uint64_t memory_handle = 0xE203;
-
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle, "temp_buffer");
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_IMAGE, image_handle, "temp_image");
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, memory_handle, "temp_memory");
-
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle), "temp_buffer");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_IMAGE, image_handle), "temp_image");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, memory_handle), "temp_memory");
-
-    DeviceMemoryReport::Get().OnDestroyObject(buffer_handle, VK_OBJECT_TYPE_BUFFER);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle), "");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_IMAGE, image_handle), "temp_image");
-
-    DeviceMemoryReport::Get().OnDestroyObject(image_handle, VK_OBJECT_TYPE_IMAGE);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_IMAGE, image_handle), "");
-
-    VkDevice dummy_device = reinterpret_cast<VkDevice>(0xD001);
-    VkDeviceMemory dummy_memory = reinterpret_cast<VkDeviceMemory>(memory_handle);
-    DeviceMemoryReport::Get().OnAllocateMemory(dummy_device, dummy_memory, 1024, 0, 0);
-    DeviceMemoryReport::Get().OnFreeMemory(dummy_device, dummy_memory);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, memory_handle), "");
-
-    // On callback-capable devices, OnFreeMemory must keep the debug name intact until the
-    // VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT callback emits DESTROY.
-    VkDevice callback_device = reinterpret_cast<VkDevice>(0xD002);
-    DeviceMemoryReport::Get().SetHasMemoryReportCallback(callback_device, true);
-    const uint64_t callback_mem_handle = 0xE204;
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, callback_mem_handle, "callback_memory");
-    DeviceMemoryReport::Get().OnFreeMemory(callback_device, reinterpret_cast<VkDeviceMemory>(callback_mem_handle));
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, callback_mem_handle), "callback_memory");
-
-    VkDeviceMemoryReportCallbackDataEXT free_cb = {};
-    free_cb.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_REPORT_CALLBACK_DATA_EXT;
-    free_cb.flags = 0;
-    free_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
-    free_cb.memoryObjectId = 0x9001;
-    free_cb.size = 1024;
-    free_cb.objectType = VK_OBJECT_TYPE_DEVICE_MEMORY;
-    free_cb.objectHandle = callback_mem_handle;
-    DeviceMemoryReport::MemoryReportCallback(&free_cb, nullptr);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, callback_mem_handle), "");
-
-    // Retiring a stale active VkDeviceMemory allocation via a duplicate ALLOCATE_EXT (without an
-    // intervening FREE_EXT) also clears its debug name so the replacement does not inherit it.
-    const uint64_t recycled_mem_handle = 0xE205;
-    VkDeviceMemoryReportCallbackDataEXT alloc_cb = {};
-    alloc_cb.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_REPORT_CALLBACK_DATA_EXT;
-    alloc_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT;
-    alloc_cb.memoryObjectId = 0x9002;
-    alloc_cb.size = 2048;
-    alloc_cb.objectType = VK_OBJECT_TYPE_DEVICE_MEMORY;
-    alloc_cb.objectHandle = recycled_mem_handle;
-    DeviceMemoryReport::MemoryReportCallback(&alloc_cb, nullptr);
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, recycled_mem_handle, "old_heap_name");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, recycled_mem_handle), "old_heap_name");
-
-    alloc_cb.memoryObjectId = 0x9003;
-    alloc_cb.size = 4096;
-    DeviceMemoryReport::MemoryReportCallback(&alloc_cb, nullptr);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, recycled_mem_handle), "");
-
-    alloc_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
-    DeviceMemoryReport::MemoryReportCallback(&alloc_cb, nullptr);
-}
-
-TEST_F(DeviceMemoryReportTests, DebugObjectNameClearOnlyAffectsItsOwnType) {
-    TEST_DESCRIPTION("Test that clearing the name of a destroyed object spares a same-numbered object of another type");
-
-    InitializeDeviceMemoryReportPerfetto();
-
-    // Handles are only unique within an object type, so a buffer, an image, a device memory
-    // allocation, and a driver memoryObjectId can legitimately carry the same numeric value.
-    const uint64_t shared_handle = 0xE301;
-
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_BUFFER, shared_handle, "collided_buffer");
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_IMAGE, shared_handle, "collided_image");
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, shared_handle, "collided_memory");
-
-    DeviceMemoryReport::Get().OnDestroyObject(shared_handle, VK_OBJECT_TYPE_BUFFER);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, shared_handle), "");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_IMAGE, shared_handle), "collided_image");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, shared_handle), "collided_memory");
-
-    // Freeing a driver-internal allocation whose memoryObjectId matches shared_handle must not
-    // erase the live VkDeviceMemory's debug name.
-    VkDeviceMemoryReportCallbackDataEXT driver_cb = {};
-    driver_cb.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_REPORT_CALLBACK_DATA_EXT;
-    driver_cb.flags = 0;
-    driver_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT;
-    driver_cb.memoryObjectId = shared_handle;
-    driver_cb.size = 4096;
-    driver_cb.objectType = VK_OBJECT_TYPE_COMMAND_BUFFER;
-    driver_cb.objectHandle = 0x9999;
-    DeviceMemoryReport::MemoryReportCallback(&driver_cb, nullptr);
-    driver_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
-    DeviceMemoryReport::MemoryReportCallback(&driver_cb, nullptr);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, shared_handle), "collided_memory");
-
-    DeviceMemoryReport::Get().OnDestroyObject(shared_handle, VK_OBJECT_TYPE_IMAGE);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_IMAGE, shared_handle), "");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, shared_handle), "collided_memory");
-}
-
-TEST_F(DeviceMemoryReportTests, DebugObjectNamesLegacyDebugReportTypes) {
-    TEST_DESCRIPTION("Test that VK_EXT_debug_marker object types map to their VkObjectType counterparts");
-
-    InitializeDeviceMemoryReportPerfetto();
-
-    const uint64_t buffer_handle = 0xE401;
-    const uint64_t image_handle = 0xE402;
-    const uint64_t memory_handle = 0xE403;
-
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT, buffer_handle, "marker_buffer");
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_DEBUG_REPORT_OBJECT_TYPE_IMAGE_EXT, image_handle, "marker_image");
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_DEBUG_REPORT_OBJECT_TYPE_DEVICE_MEMORY_EXT, memory_handle, "marker_memory");
-
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle), "marker_buffer");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_IMAGE, image_handle), "marker_image");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_DEVICE_MEMORY, memory_handle), "marker_memory");
-
-    // Clearing through the legacy overload clears the underlying VkObjectType entry.
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT, buffer_handle, nullptr);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, buffer_handle), "");
-
-    // Untracked legacy object types are ignored.
-    DeviceMemoryReport::Get().SetDebugObjectName(VK_DEBUG_REPORT_OBJECT_TYPE_PIPELINE_EXT, 0xE404, "marker_pipeline");
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_PIPELINE, 0xE404), "");
 }

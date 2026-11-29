@@ -49,12 +49,6 @@ std::unordered_set<VkImage> g_bound_images;
 bool g_buffer_bound_at_last_requirements_query = false;
 bool g_image_bound_at_last_requirements_query = false;
 
-// Controls whether the stub driver implements VK_EXT_debug_utils / VK_EXT_debug_marker naming.
-bool g_stub_supports_debug_utils = false;
-bool g_stub_supports_debug_marker = false;
-int g_set_debug_utils_name_calls = 0;
-int g_debug_marker_set_name_calls = 0;
-
 template <typename HandleType>
 HandleType MakeHandle(uintptr_t value) {
     return reinterpret_cast<HandleType>(value);
@@ -138,16 +132,6 @@ VKAPI_ATTR void VKAPI_CALL StubGetImageMemoryRequirements(VkDevice, VkImage imag
     pMemoryRequirements->memoryTypeBits = 1;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL StubSetDebugUtilsObjectNameEXT(VkDevice, const VkDebugUtilsObjectNameInfoEXT*) {
-    ++g_set_debug_utils_name_calls;
-    return VK_SUCCESS;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL StubDebugMarkerSetObjectNameEXT(VkDevice, const VkDebugMarkerObjectNameInfoEXT*) {
-    ++g_debug_marker_set_name_calls;
-    return VK_SUCCESS;
-}
-
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL StubGetDeviceProcAddr(VkDevice, const char* pName) {
     if (pName == nullptr) return nullptr;
     const std::string name(pName);
@@ -168,12 +152,6 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL StubGetDeviceProcAddr(VkDevice, const c
     }
     if (name == "vkGetBufferMemoryRequirements") return reinterpret_cast<PFN_vkVoidFunction>(StubGetBufferMemoryRequirements);
     if (name == "vkGetImageMemoryRequirements") return reinterpret_cast<PFN_vkVoidFunction>(StubGetImageMemoryRequirements);
-    if (g_stub_supports_debug_utils && name == "vkSetDebugUtilsObjectNameEXT") {
-        return reinterpret_cast<PFN_vkVoidFunction>(StubSetDebugUtilsObjectNameEXT);
-    }
-    if (g_stub_supports_debug_marker && name == "vkDebugMarkerSetObjectNameEXT") {
-        return reinterpret_cast<PFN_vkVoidFunction>(StubDebugMarkerSetObjectNameEXT);
-    }
 
     // Everything else is not implemented by the stub driver.
     return nullptr;
@@ -212,10 +190,6 @@ class DeviceMemoryReportDispatchTests : public ::testing::Test {
         g_bound_images.clear();
         g_buffer_bound_at_last_requirements_query = false;
         g_image_bound_at_last_requirements_query = false;
-        g_stub_supports_debug_utils = false;
-        g_stub_supports_debug_marker = false;
-        g_set_debug_utils_name_calls = 0;
-        g_debug_marker_set_name_calls = 0;
     }
 
     void TearDown() override {
@@ -466,68 +440,14 @@ TEST_F(DeviceMemoryReportDispatchTests, BindImageMemory2SkipsDisjointImagePlaneB
     EXPECT_EQ(DeviceMemoryReport::Get().GetRecordedResourceSize(VK_OBJECT_TYPE_IMAGE, AsObjectHandle(image)), 0u);
 }
 
-TEST_F(DeviceMemoryReportDispatchTests, SetDebugUtilsObjectNameStandaloneAndChained) {
-    // 1. Standalone: driver/lower layers do not implement vkSetDebugUtilsObjectNameEXT.
-    g_stub_supports_debug_utils = false;
-    FakeDevice standalone_device;
-    VkBuffer buffer = MakeHandle<VkBuffer>(0xB9001);
-
-    auto pfn_set_name = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(
-        vkGetDeviceProcAddr(standalone_device.handle(), "vkSetDebugUtilsObjectNameEXT"));
-    ASSERT_NE(pfn_set_name, nullptr);
-
-    VkDebugUtilsObjectNameInfoEXT name_info = {};
-    name_info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
-    name_info.objectType = VK_OBJECT_TYPE_BUFFER;
-    name_info.objectHandle = AsObjectHandle(buffer);
-    name_info.pObjectName = "standalone_buffer";
-
-    EXPECT_EQ(pfn_set_name(standalone_device.handle(), &name_info), VK_SUCCESS);
-    EXPECT_EQ(g_set_debug_utils_name_calls, 0);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, AsObjectHandle(buffer)),
-              "standalone_buffer");
-
-    // 2. Chained: driver/lower layer implements vkSetDebugUtilsObjectNameEXT.
-    g_stub_supports_debug_utils = true;
-    FakeDevice chained_device;
-    name_info.pObjectName = "chained_buffer";
-
-    EXPECT_EQ(pfn_set_name(chained_device.handle(), &name_info), VK_SUCCESS);
-    EXPECT_EQ(g_set_debug_utils_name_calls, 1);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_BUFFER, AsObjectHandle(buffer)),
-              "chained_buffer");
-}
-
-TEST_F(DeviceMemoryReportDispatchTests, DebugMarkerSetObjectNameStandaloneAndChained) {
-    // 1. Standalone: driver/lower layers do not implement vkDebugMarkerSetObjectNameEXT.
-    g_stub_supports_debug_marker = false;
-    FakeDevice standalone_device;
-    VkImage image = MakeHandle<VkImage>(0xB9002);
-
-    auto pfn_marker_set_name = reinterpret_cast<PFN_vkDebugMarkerSetObjectNameEXT>(
-        vkGetDeviceProcAddr(standalone_device.handle(), "vkDebugMarkerSetObjectNameEXT"));
-    ASSERT_NE(pfn_marker_set_name, nullptr);
-
-    VkDebugMarkerObjectNameInfoEXT marker_info = {};
-    marker_info.sType = VK_STRUCTURE_TYPE_DEBUG_MARKER_OBJECT_NAME_INFO_EXT;
-    marker_info.objectType = VK_DEBUG_REPORT_OBJECT_TYPE_IMAGE_EXT;
-    marker_info.object = AsObjectHandle(image);
-    marker_info.pObjectName = "standalone_image";
-
-    EXPECT_EQ(pfn_marker_set_name(standalone_device.handle(), &marker_info), VK_SUCCESS);
-    EXPECT_EQ(g_debug_marker_set_name_calls, 0);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_IMAGE, AsObjectHandle(image)),
-              "standalone_image");
-
-    // 2. Chained: driver/lower layer implements vkDebugMarkerSetObjectNameEXT.
-    g_stub_supports_debug_marker = true;
-    FakeDevice chained_device;
-    marker_info.pObjectName = "chained_image";
-
-    EXPECT_EQ(pfn_marker_set_name(chained_device.handle(), &marker_info), VK_SUCCESS);
-    EXPECT_EQ(g_debug_marker_set_name_calls, 1);
-    EXPECT_EQ(DeviceMemoryReportTestPeer::GetDebugObjectName(VK_OBJECT_TYPE_IMAGE, AsObjectHandle(image)),
-              "chained_image");
+TEST_F(DeviceMemoryReportDispatchTests, DoesNotProvideDebugNamingEntryPoints) {
+    // Debug object names are published by VK_LAYER_GOOGLE_DebugMarker. This layer must not hand out
+    // naming entry points of its own when nothing below it implements them.
+    FakeDevice device;
+    for (const char* name : {"vkSetDebugUtilsObjectNameEXT", "vkSetDebugUtilsObjectTagEXT", "vkCmdBeginDebugUtilsLabelEXT",
+                             "vkDebugMarkerSetObjectNameEXT", "vkCmdDebugMarkerBeginEXT"}) {
+        EXPECT_EQ(vkGetDeviceProcAddr(device.handle(), name), nullptr) << name;
+    }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL StubEnumerateDeviceExtensionPropertiesWithOverlap(
@@ -611,39 +531,28 @@ TEST_F(DeviceMemoryReportDispatchTests, EnumerateDeviceExtensionPropertiesDedupl
     VkPhysicalDevice physical_device = instance.physical_device();
 
     // Downstream exposes VK_KHR_swapchain + VK_EXT_device_memory_report (2 extensions).
-    // The layer merges VK_EXT_device_memory_report (duplicate) + VK_EXT_debug_marker (new),
-    // so both the count query and the fill query must report 3 extensions.
+    // The layer's VK_EXT_device_memory_report is a duplicate, so both the count query and the fill
+    // query must report 2 extensions.
     uint32_t count = 0;
     EXPECT_EQ(vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &count, nullptr), VK_SUCCESS);
-    EXPECT_EQ(count, 3u);
+    EXPECT_EQ(count, 2u);
 
-    // Passing non-null pProperties with count == 0 or count < 3 must return VK_INCOMPLETE.
-    std::vector<VkExtensionProperties> properties(3);
+    // Passing non-null pProperties with count == 0 or count < 2 must return VK_INCOMPLETE.
+    std::vector<VkExtensionProperties> properties(2);
     uint32_t zero_count = 0;
     EXPECT_EQ(vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &zero_count, properties.data()), VK_INCOMPLETE);
     EXPECT_EQ(zero_count, 0u);
 
-    uint32_t partial_count = 2;
+    uint32_t partial_count = 1;
     EXPECT_EQ(vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &partial_count, properties.data()), VK_INCOMPLETE);
-    EXPECT_EQ(partial_count, 2u);
+    EXPECT_EQ(partial_count, 1u);
 
-    uint32_t full_count = 3;
+    uint32_t full_count = 2;
     EXPECT_EQ(vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &full_count, properties.data()), VK_SUCCESS);
-    EXPECT_EQ(full_count, 3u);
-}
-
-TEST_F(DeviceMemoryReportDispatchTests, CreateDebugUtilsMessengerStubInitializesHandle) {
-    FakeInstance instance;
-    auto pfn_create_messenger = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
-        vkGetInstanceProcAddr(instance.handle(), "vkCreateDebugUtilsMessengerEXT"));
-    ASSERT_NE(pfn_create_messenger, nullptr);
-
-    VkDebugUtilsMessengerCreateInfoEXT create_info = {};
-    create_info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
-    VkDebugUtilsMessengerEXT messenger = MakeHandle<VkDebugUtilsMessengerEXT>(0xDEADBEEF);
-
-    EXPECT_EQ(pfn_create_messenger(instance.handle(), &create_info, nullptr, &messenger), VK_SUCCESS);
-    EXPECT_EQ(messenger, static_cast<VkDebugUtilsMessengerEXT>(VK_NULL_HANDLE));
+    EXPECT_EQ(full_count, 2u);
+    for (const auto& property : properties) {
+        EXPECT_STRNE(property.extensionName, VK_EXT_DEBUG_MARKER_EXTENSION_NAME);
+    }
 }
 
 // Runs the layer's vkCreateDevice against the stub driver, with an optional application pNext chain.
