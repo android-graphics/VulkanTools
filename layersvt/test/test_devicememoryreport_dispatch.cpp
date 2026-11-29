@@ -21,6 +21,7 @@
 // Vulkan implementation.
 
 #include "device_memory_report.h"
+#include "device_memory_report_perfetto.h"
 #include "test_devicememoryreport_peer.h"
 #include "vk_layer_table.h"
 
@@ -31,6 +32,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace {
 

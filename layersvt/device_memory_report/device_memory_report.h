@@ -42,7 +42,7 @@ const char* GetImageCluster(VkImageUsageFlags usage, VkMemoryPropertyFlags memFl
 
 /**
  * The DeviceMemoryReport class is responsible for tracking Vulkan device memory
- * allocations and object associations, sending live memory usage counters to Perfetto traces.
+ * allocations and object associations, and reporting them to Perfetto traces.
  *
  * It tracks allocations per object handle, categorizing memory by usage
  * types (e.g., textures, surfaces, buffers).
@@ -55,11 +55,24 @@ const char* GetImageCluster(VkImageUsageFlags usage, VkMemoryPropertyFlags memFl
  * are tracked to attribute memory allocations to usage categories. Debug object names are not
  * handled by this layer; VK_LAYER_GOOGLE_DebugMarker publishes them.
  *
- * Track Categories:
- * Memory usage counters are reported to Perfetto under:
- * - Driver vs Application allocations (e.g., vulkan.mem.driver.* vs vulkan.mem.app.*)
- * - Usages (vulkan.mem.*.usage.<category>)
- * - Instant events under the "VulkanDeviceMemoryReport" category ("VulkanMemoryAllocation")
+ * What is emitted:
+ * Usage counters (vulkan.mem.app.usage.<cluster> and vulkan.mem.driver.usage.<cluster>) under the
+ * "VulkanDeviceMemoryReport" track event category, and one VulkanMemoryEvent TracePacket per
+ * memory event on the "vulkan.memory_tracker" data source (see VulkanMemoryEventData in
+ * device_memory_report_perfetto.h for the encoding):
+ * - SOURCE_DEVICE_MEMORY: an application VkDeviceMemory. OP_CREATE on allocate or import,
+ *   OP_DESTROY on free or unimport. Cluster "unbound_memory".
+ * - SOURCE_BUFFER / SOURCE_IMAGE: a buffer or image bound into a VkDeviceMemory (device_memory).
+ *   OP_BIND when bound, OP_DESTROY_BOUND when the binding goes away (the resource is unbound,
+ *   re-bound, destroyed, its memory is freed, or the binding is clamped and re-bound). Cluster is
+ *   the resource's usage cluster (GetBufferCluster / GetImageCluster).
+ * - SOURCE_DRIVER: a driver-internal allocation reported by VK_EXT_device_memory_report
+ *   (device_memory is its memoryObjectId). OP_CREATE / OP_DESTROY. Cluster is the usage cluster of
+ *   the VkBuffer / VkImage it belongs to, or "driver". When a buffer or image is created after its
+ *   driver allocations were reported, they are re-attributed with OP_DESTROY (old cluster) then
+ *   OP_CREATE (new cluster).
+ * When a session starts, OP_CREATE is replayed for every live allocation, each followed by OP_BIND
+ * for its live bindings, all with the same timestamp.
  *
  * This class is a singleton and provides thread-safe access to its state.
  */
@@ -202,11 +215,24 @@ class DeviceMemoryReport {
     void OnCreateBuffer(uint64_t buffer_handle, VkBufferUsageFlags usage, VkDeviceSize size);
 
     /**
-     * @brief Dumps the current state of counters and allocations to Perfetto.
-     * Invoked when a new Perfetto tracing session starts. Acquires counter_mutex_,
+     * @brief Writes the current values of the usage counters to Perfetto.
+     * Invoked when a new track event session starts. Acquires counter_mutex_,
      * so it must not be called while that lock is held.
      */
-    void DumpCurrentCountersAndAllocations();
+    void DumpCurrentCounters();
+
+    /**
+     * @brief Session-start replay for a vulkan.memory_tracker data source instance.
+     *
+     * Emits, to that instance only, OP_CREATE for every live allocation with a known size, each
+     * followed by OP_BIND for each of its live bindings, all with one timestamp taken at the start of
+     * the replay. Live events are held back from the instance until the replay is done. Invoked from
+     * the data source's OnStart. Acquires counter_mutex_, so it must not be called while that lock
+     * is held.
+     *
+     * @param instance_index The data source instance index (StartArgs::internal_instance_index).
+     */
+    void ReplayLiveAllocations(uint32_t instance_index);
 
     /**
      * @brief Handles destruction of a Vulkan object, cleaning up tracked usage state.

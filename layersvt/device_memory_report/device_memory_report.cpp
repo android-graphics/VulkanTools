@@ -18,6 +18,7 @@
 #include "perfetto/perfetto.h"
 #include <algorithm>
 #include <cassert>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,6 +28,37 @@ namespace {
 // Returns the number of bytes of [offset, offset + size) that lie within an allocation of total_size bytes.
 VkDeviceSize ClampToAllocation(VkDeviceSize offset, VkDeviceSize size, VkDeviceSize total_size) {
     return offset < total_size ? std::min(size, total_size - offset) : 0;
+}
+
+using Event = perfetto::protos::pbzero::VulkanMemoryEvent;
+
+// An event for a VkDeviceMemory allocation (application) or a driver-internal allocation.
+VulkanMemoryEventData AllocationEvent(Event::Operation operation, bool is_driver, uint64_t memory_object_id, VkDeviceSize size,
+                                      VkObjectType object_type, uint64_t object_handle, const char* cluster) {
+    return {
+        .source = is_driver ? Event::SOURCE_DRIVER : Event::SOURCE_DEVICE_MEMORY,
+        .operation = operation,
+        .device_memory = memory_object_id,
+        .object_handle = object_handle,
+        .memory_size = size,
+        .object_type = object_type,
+        .cluster = cluster,
+    };
+}
+
+// An event for a buffer or image bound into a VkDeviceMemory allocation.
+VulkanMemoryEventData BindingEvent(Event::Operation operation, VkObjectType object_type, uint64_t resource_handle,
+                                   uint64_t memory_handle, VkDeviceSize size, VkDeviceSize offset, const char* cluster) {
+    return {
+        .source = object_type == VK_OBJECT_TYPE_IMAGE ? Event::SOURCE_IMAGE : Event::SOURCE_BUFFER,
+        .operation = operation,
+        .device_memory = memory_handle,
+        .object_handle = resource_handle,
+        .memory_size = size,
+        .offset = offset,
+        .object_type = object_type,
+        .cluster = cluster,
+    };
 }
 
 }  // namespace
@@ -254,33 +286,6 @@ void DeviceMemoryReport::UpdateAllocationUnboundCounter(const AllocationKey& key
     allocation.applied_unbound_bytes = new_unbound;
 }
 
-namespace {
-
-struct AllocationTraceEvent {
-    const char* operation;
-    const char* source;
-    uint64_t memory_object_id;
-    VkDeviceSize size;
-    VkDeviceSize offset;
-    VkObjectType object_type;
-    uint64_t object_handle;
-    const char* memory_type;
-};
-
-void EmitAllocationTraceEvent(const AllocationTraceEvent& event) {
-    TRACE_EVENT_INSTANT("VulkanDeviceMemoryReport", "VulkanMemoryAllocation",
-                        "operation", event.operation,
-                        "source", event.source,
-                        "memory_object_id", event.memory_object_id,
-                        "size", static_cast<uint64_t>(event.size),
-                        "offset", static_cast<uint64_t>(event.offset),
-                        "object_type", static_cast<int32_t>(event.object_type),
-                        "object_handle", event.object_handle,
-                        "memory_type", event.memory_type);
-}
-
-}  // namespace
-
 void DeviceMemoryReport::RemoveResourceBinding(const ObjectKey& resource_key, Resource& resource, bool update_unbound_counter) {
     if (resource.bound_memory == 0) return;
 
@@ -292,7 +297,6 @@ void DeviceMemoryReport::RemoveResourceBinding(const ObjectKey& resource_key, Re
 
     auto& allocation = allocation_it->second;
     const auto& [object_type, object_handle] = resource_key;
-    bool is_image = (object_type == VK_OBJECT_TYPE_IMAGE);
     const char* cluster_name = resource.GetCluster(allocation.mem_flags);
 
     auto& suballocations = allocation.sub_allocations;
@@ -300,24 +304,16 @@ void DeviceMemoryReport::RemoveResourceBinding(const ObjectKey& resource_key, Re
     // since a single memory block can have multiple resources bound to it.
     for (auto it = suballocations.begin(); it != suballocations.end(); ++it) {
         if (it->object_type == object_type && it->resource_handle == object_handle) {
-            VkDeviceSize suballocation_size = it->size;
-            VkDeviceSize suballocation_offset = it->offset;
+            const VkDeviceSize suballocation_size = it->size;
+            const VkDeviceSize suballocation_offset = it->offset;
             SubtractCounterBytes(it->usage_track, suballocation_size);
             suballocations.erase(it);
             if (update_unbound_counter) {
                 UpdateAllocationUnboundCounter(AllocationKey::App(memory_handle));
             }
 
-            EmitAllocationTraceEvent({
-                .operation = "DESTROY",
-                .source = is_image ? "IMAGE" : "BUFFER",
-                .memory_object_id = memory_handle,
-                .size = suballocation_size,
-                .offset = suballocation_offset,
-                .object_type = object_type,
-                .object_handle = object_handle,
-                .memory_type = cluster_name,
-            });
+            EmitVulkanMemoryEvent(BindingEvent(Event::OP_DESTROY_BOUND, object_type, object_handle, memory_handle,
+                                               suballocation_size, suballocation_offset, cluster_name));
             break;
         }
     }
@@ -351,25 +347,17 @@ void DeviceMemoryReport::BindResourceMemoryLocked(const ObjectKey& resource_key,
     // Suballocations represent individual resources (like buffers or images) that are bound 
     // to specific offset regions within a single large memory allocation. 
     // We add a record here to track this specific resource's footprint within the larger memory block.
-    allocation.sub_allocations.push_back({ object_type, resource_handle, memory_offset, res_size, new_usage_track });
+    allocation.sub_allocations.push_back(
+        {object_type, resource_handle, memory_offset, res_size, new_usage_track});
     resource.bound_memory = memory_handle;
 
     // Each distinct virtual resource handle adds its clamped size to its specific category track upon binding.
     AddCounterBytes(new_usage_track, res_size);
     UpdateAllocationUnboundCounter(key);
 
-    bool is_image = (object_type == VK_OBJECT_TYPE_IMAGE);
     const char* cluster_name = resource.GetCluster(allocation.mem_flags);
-    EmitAllocationTraceEvent({
-        .operation = "BIND",
-        .source = is_image ? "IMAGE" : "BUFFER",
-        .memory_object_id = memory_handle,
-        .size = res_size,
-        .offset = memory_offset,
-        .object_type = object_type,
-        .object_handle = resource_handle,
-        .memory_type = cluster_name,
-    });
+    EmitVulkanMemoryEvent(BindingEvent(Event::OP_BIND, object_type, resource_handle, memory_handle, res_size, memory_offset,
+                                       cluster_name));
 }
 
 void DeviceMemoryReport::ClampSubAllocationsToAllocation(const AllocationKey& key) {
@@ -419,22 +407,13 @@ void DeviceMemoryReport::RemoveAllocationTracking(const AllocationKey& key) {
     for (const auto& suballocation : allocation.sub_allocations) {
         SubtractCounterBytes(suballocation.usage_track, suballocation.size);
         auto resource_iterator = resources_.find({suballocation.object_type, suballocation.resource_handle});
-        bool is_image = (suballocation.object_type == VK_OBJECT_TYPE_IMAGE);
         const char* cluster_name = "unbound_memory";
         if (resource_iterator != resources_.end()) {
             cluster_name = resource_iterator->second.GetCluster(allocation.mem_flags);
             resource_iterator->second.bound_memory = 0;
         }
-        EmitAllocationTraceEvent({
-            .operation = "DESTROY",
-            .source = is_image ? "IMAGE" : "BUFFER",
-            .memory_object_id = key.id,
-            .size = suballocation.size,
-            .offset = suballocation.offset,
-            .object_type = suballocation.object_type,
-            .object_handle = suballocation.resource_handle,
-            .memory_type = cluster_name,
-        });
+        EmitVulkanMemoryEvent(BindingEvent(Event::OP_DESTROY_BOUND, suballocation.object_type, suballocation.resource_handle,
+                                           key.id, suballocation.size, suballocation.offset, cluster_name));
     }
     if (allocation.applied_unbound_bytes > 0) {
         SubtractCounterBytes(allocation.unbound_usage_track, allocation.applied_unbound_bytes);
@@ -485,26 +464,10 @@ void DeviceMemoryReport::ReattributeDriverAllocations(uint64_t object_handle, Vk
         }
         // Re-attribution is published as DESTROY (old cluster) + CREATE (new cluster) so that
         // consumers summing CREATE/DESTROY sizes per memory_type stay balanced.
-        EmitAllocationTraceEvent({
-            .operation = "DESTROY",
-            .source = "DRIVER",
-            .memory_object_id = key.id,
-            .size = allocation.total_size,
-            .offset = 0,
-            .object_type = allocation.object_type,
-            .object_handle = allocation.object_handle,
-            .memory_type = old_cluster_name,
-        });
-        EmitAllocationTraceEvent({
-            .operation = "CREATE",
-            .source = "DRIVER",
-            .memory_object_id = key.id,
-            .size = allocation.total_size,
-            .offset = 0,
-            .object_type = allocation.object_type,
-            .object_handle = allocation.object_handle,
-            .memory_type = allocation.cluster_name,
-        });
+        EmitVulkanMemoryEvent(AllocationEvent(Event::OP_DESTROY, /*is_driver=*/true, key.id, allocation.total_size,
+                                              allocation.object_type, allocation.object_handle, old_cluster_name));
+        EmitVulkanMemoryEvent(AllocationEvent(Event::OP_CREATE, /*is_driver=*/true, key.id, allocation.total_size,
+                                              allocation.object_type, allocation.object_handle, allocation.cluster_name));
     }
 }
 
@@ -534,50 +497,48 @@ void DeviceMemoryReport::OnDestroyObject(uint64_t object_handle, VkObjectType ob
     }
 }
 
-void DeviceMemoryReport::DumpCurrentCountersAndAllocations() {
+void DeviceMemoryReport::DumpCurrentCounters() {
     std::lock_guard<std::mutex> lock(counter_mutex_);
     for (const auto& pair : usage_memory_bytes_) {
         if (pair.second > 0) {
             TRACE_COUNTER("VulkanDeviceMemoryReport", GetCounterTrack(pair.first), pair.second);
         }
     }
+}
 
+void DeviceMemoryReport::ReplayLiveAllocations(uint32_t instance_index) {
+    std::lock_guard<std::mutex> lock(counter_mutex_);
+    // Every replayed event carries the same timestamp, so consumers see the state at session start
+    // as a single point in time.
+    const uint64_t timestamp = GetVulkanMemoryTraceTimeNs();
     for (const auto& pair : memory_allocations_) {
         uint64_t memory_handle = pair.first.id;
         const auto& allocation = pair.second;
         if (allocation.total_size == 0) continue;
 
-        const char* memory_type = allocation.is_driver ? allocation.cluster_name : "unbound_memory";
-        EmitAllocationTraceEvent({
-            .operation = "CREATE",
-            .source = allocation.is_driver ? "DRIVER" : "DEVICE_MEMORY",
-            .memory_object_id = memory_handle,
-            .size = allocation.total_size,
-            .offset = 0,
-            .object_type = allocation.object_type,
-            .object_handle = allocation.object_handle,
-            .memory_type = memory_type,
-        });
+        const char* cluster_name = allocation.is_driver ? allocation.cluster_name : "unbound_memory";
+        VulkanMemoryEventData create =
+            AllocationEvent(Event::OP_CREATE, allocation.is_driver, memory_handle, allocation.total_size,
+                            allocation.object_type, allocation.object_handle, cluster_name);
+        create.timestamp = timestamp;
+        EmitVulkanMemoryEvent(create, instance_index);
 
         for (const auto& suballocation : allocation.sub_allocations) {
             auto resource_iterator = resources_.find({suballocation.object_type, suballocation.resource_handle});
-            bool is_image = (suballocation.object_type == VK_OBJECT_TYPE_IMAGE);
-            const char* cluster_name = (resource_iterator != resources_.end())
-                                           ? resource_iterator->second.GetCluster(allocation.mem_flags)
-                                           : "unbound_memory";
+            const char* binding_cluster_name = (resource_iterator != resources_.end())
+                                                   ? resource_iterator->second.GetCluster(allocation.mem_flags)
+                                                   : "unbound_memory";
 
-            EmitAllocationTraceEvent({
-                .operation = "BIND",
-                .source = is_image ? "IMAGE" : "BUFFER",
-                .memory_object_id = memory_handle,
-                .size = suballocation.size,
-                .offset = suballocation.offset,
-                .object_type = suballocation.object_type,
-                .object_handle = suballocation.resource_handle,
-                .memory_type = cluster_name,
-            });
+            VulkanMemoryEventData bind = BindingEvent(Event::OP_BIND, suballocation.object_type, suballocation.resource_handle,
+                                                      memory_handle, suballocation.size, suballocation.offset,
+                                                      binding_cluster_name);
+            bind.timestamp = timestamp;
+            EmitVulkanMemoryEvent(bind, instance_index);
         }
     }
+    // Live events are held back from the instance until now, and are emitted with counter_mutex_
+    // held, so none of them is written before the replay or duplicated by it.
+    MarkVulkanMemoryReplayDone(instance_index);
 }
 
 void DeviceMemoryReport::OnMemoryReportEvent(const VkDeviceMemoryReportCallbackDataEXT* pCallbackData) {
@@ -590,9 +551,8 @@ void DeviceMemoryReport::OnMemoryReportEvent(const VkDeviceMemoryReportCallbackD
     const bool is_driver = pCallbackData->objectType != VK_OBJECT_TYPE_DEVICE_MEMORY;
     const AllocationKey key = is_driver ? AllocationKey::Driver(pCallbackData->memoryObjectId)
                                         : AllocationKey::App(pCallbackData->objectHandle);
-    const char* source = is_driver ? "DRIVER" : "DEVICE_MEMORY";
 
-    const char* operation_name = nullptr;
+    std::optional<Event::Operation> operation;
     const char* memory_type = "unbound_memory";
     VkDeviceSize event_size = pCallbackData->size;
     VkObjectType event_object_type = pCallbackData->objectType;
@@ -611,16 +571,8 @@ void DeviceMemoryReport::OnMemoryReportEvent(const VkDeviceMemoryReportCallbackD
             const VkObjectType stale_object_type = stale.object_type;
             const uint64_t stale_object_handle = stale.object_handle;
             RemoveAllocationTracking(key);
-            EmitAllocationTraceEvent({
-                .operation = "DESTROY",
-                .source = source,
-                .memory_object_id = key.id,
-                .size = stale_size,
-                .offset = 0,
-                .object_type = stale_object_type,
-                .object_handle = stale_object_handle,
-                .memory_type = stale_memory_type,
-            });
+            EmitVulkanMemoryEvent(AllocationEvent(Event::OP_DESTROY, is_driver, key.id, stale_size, stale_object_type,
+                                                  stale_object_handle, stale_memory_type));
         }
         auto& allocation = memory_allocations_[key];
         allocation.total_size = pCallbackData->size;
@@ -631,7 +583,7 @@ void DeviceMemoryReport::OnMemoryReportEvent(const VkDeviceMemoryReportCallbackD
             // Also resolves cluster_name for the CREATE event. App allocations are updated below.
             UpdateAllocationUnboundCounter(key);
         }
-        operation_name = "CREATE";
+        operation = Event::OP_CREATE;
         memory_type = is_driver ? allocation.cluster_name : "unbound_memory";
     } else if (pCallbackData->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT ||
                pCallbackData->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT) {
@@ -642,27 +594,19 @@ void DeviceMemoryReport::OnMemoryReportEvent(const VkDeviceMemoryReportCallbackD
             event_object_type = allocation_iterator->second.object_type;
             event_object_handle = allocation_iterator->second.object_handle;
             RemoveAllocationTracking(key);
-            operation_name = "DESTROY";
+            operation = Event::OP_DESTROY;
         }
     }
 
-    if (operation_name != nullptr) {
-        EmitAllocationTraceEvent({
-            .operation = operation_name,
-            .source = source,
-            .memory_object_id = key.id,
-            .size = event_size,
-            .offset = 0,
-            .object_type = event_object_type,
-            .object_handle = event_object_handle,
-            .memory_type = memory_type,
-        });
+    if (operation.has_value()) {
+        EmitVulkanMemoryEvent(AllocationEvent(*operation, is_driver, key.id, event_size, event_object_type,
+                                              event_object_handle, memory_type));
     }
 
     if (!is_driver && (pCallbackData->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT ||
                        pCallbackData->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT)) {
         // Bindings recorded against a placeholder before its size was known are clamped after CREATE,
-        // so the corrective DESTROY/BIND events follow it in the trace.
+        // so the corrective DESTROY_BOUND/BIND events follow it in the trace.
         ClampSubAllocationsToAllocation(key);
         UpdateAllocationUnboundCounter(key);
     }
@@ -699,16 +643,8 @@ void DeviceMemoryReport::OnAllocateMemory(VkDevice device, VkDeviceMemory memory
         allocation.object_type = VK_OBJECT_TYPE_DEVICE_MEMORY;
         allocation.object_handle = handle;
 
-        EmitAllocationTraceEvent({
-            .operation = "CREATE",
-            .source = "DEVICE_MEMORY",
-            .memory_object_id = handle,
-            .size = size,
-            .offset = 0,
-            .object_type = VK_OBJECT_TYPE_DEVICE_MEMORY,
-            .object_handle = handle,
-            .memory_type = "unbound_memory",
-        });
+        EmitVulkanMemoryEvent(AllocationEvent(Event::OP_CREATE, /*is_driver=*/false, handle, size,
+                                              VK_OBJECT_TYPE_DEVICE_MEMORY, handle, "unbound_memory"));
 
         // Clamp bindings recorded against a placeholder after CREATE (see OnMemoryReportEvent).
         ClampSubAllocationsToAllocation(key);
@@ -724,18 +660,10 @@ void DeviceMemoryReport::OnFreeMemory(VkDevice device, VkDeviceMemory memory) {
     const AllocationKey key = AllocationKey::App(handle);
     auto allocation_iterator = memory_allocations_.find(key);
     if (allocation_iterator != memory_allocations_.end()) {
-        VkDeviceSize freed_size = allocation_iterator->second.total_size;
+        const VkDeviceSize freed_size = allocation_iterator->second.total_size;
         RemoveAllocationTracking(key);
 
-        EmitAllocationTraceEvent({
-            .operation = "DESTROY",
-            .source = "DEVICE_MEMORY",
-            .memory_object_id = handle,
-            .size = freed_size,
-            .offset = 0,
-            .object_type = VK_OBJECT_TYPE_DEVICE_MEMORY,
-            .object_handle = handle,
-            .memory_type = "unbound_memory",
-        });
+        EmitVulkanMemoryEvent(AllocationEvent(Event::OP_DESTROY, /*is_driver=*/false, handle, freed_size,
+                                              VK_OBJECT_TYPE_DEVICE_MEMORY, handle, "unbound_memory"));
     }
 }
