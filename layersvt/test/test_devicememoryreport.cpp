@@ -1235,3 +1235,19 @@ TEST_F(DeviceMemoryReportTests, VulkanMemoryTrackerLiveEventsWaitForReplay) {
     EXPECT_EQ(replayed, expected_replay);
     EXPECT_EQ(creates[3], std::make_pair(uint64_t{0xB503}, uint64_t{16384}));
 }
+
+TEST_F(DeviceMemoryReportTests, PlaceholderBindingsAreReplayed) {
+    TEST_DESCRIPTION("Test that bindings on a size-0 placeholder allocation are replayed at session start");
+
+    const uint64_t memory_handle = 0xD001;
+    const uint64_t buffer_handle = 0xD101;
+    DeviceMemoryReport::Get().OnCreateBuffer(buffer_handle, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 8192);
+    DeviceMemoryReport::Get().OnBindBufferMemory(buffer_handle, memory_handle, 0);
+    TakeEvents();
+
+    DeviceMemoryReport::Get().ReplayLiveAllocations(0);
+    ClearVulkanMemoryReplayDoneForTesting(0);
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_BUFFER, Event::OP_BIND, memory_handle, buffer_handle, 8192, "geometry_mesh"},
+    });
+}

@@ -394,14 +394,16 @@ void DeviceMemoryReport::ReplayLiveAllocations(uint32_t instance_index) {
     for (const auto& pair : memory_allocations_) {
         uint64_t memory_handle = pair.first.id;
         const auto& allocation = pair.second;
-        if (allocation.total_size == 0) continue;
-
-        const char* cluster_name = allocation.is_driver ? allocation.cluster_name : "unbound_memory";
-        VulkanMemoryEventData create =
-            AllocationEvent(Event::OP_CREATE, allocation.is_driver, memory_handle, allocation.total_size,
-                            allocation.object_type, allocation.object_handle, cluster_name);
-        create.timestamp = timestamp;
-        EmitVulkanMemoryEvent(create, instance_index);
+        // A placeholder (size not known yet) has no CREATE, but bindings recorded against it were
+        // published when bound, so they are replayed too.
+        if (allocation.total_size > 0) {
+            const char* cluster_name = allocation.is_driver ? allocation.cluster_name : "unbound_memory";
+            VulkanMemoryEventData create =
+                AllocationEvent(Event::OP_CREATE, allocation.is_driver, memory_handle, allocation.total_size,
+                                allocation.object_type, allocation.object_handle, cluster_name);
+            create.timestamp = timestamp;
+            EmitVulkanMemoryEvent(create, instance_index);
+        }
 
         for (const auto& suballocation : allocation.sub_allocations) {
             auto resource_iterator = resources_.find({suballocation.object_type, suballocation.resource_handle});
