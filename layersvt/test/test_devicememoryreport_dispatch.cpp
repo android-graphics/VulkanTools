@@ -30,6 +30,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -214,8 +215,24 @@ class DeviceMemoryReportDispatchTests : public ::testing::Test {
     }
 
     void TearDown() override {
+        SetVulkanMemoryEventHookForTesting({});
         DeviceMemoryReport::Get().Reset();
     }
+
+    // Records every emitted event with @p operation (or every event, for OP_UNSPECIFIED) into
+    // events_, which outlives the test body, so the hook never refers to a destroyed object even if
+    // an assertion returns early. TearDown removes the hook.
+    void CaptureEvents(perfetto::protos::pbzero::VulkanMemoryEvent::Operation operation =
+                           perfetto::protos::pbzero::VulkanMemoryEvent::OP_UNSPECIFIED) {
+        events_.clear();
+        SetVulkanMemoryEventHookForTesting([this, operation](const VulkanMemoryEventData& event) {
+            if (operation == perfetto::protos::pbzero::VulkanMemoryEvent::OP_UNSPECIFIED || event.operation == operation) {
+                events_.push_back(event);
+            }
+        });
+    }
+
+    std::vector<VulkanMemoryEventData> events_;
 };
 
 TEST_F(DeviceMemoryReportDispatchTests, ProactiveMemoryRequirementsQuery) {
@@ -295,10 +312,8 @@ TEST_F(DeviceMemoryReportDispatchTests, CreateImageSkipsMemoryRequirementsForAnd
 
     // Once the AHardwareBuffer memory is bound, the post-bind size is queried and clamped to the
     // imported VkDeviceMemory allocation size.
-    std::vector<VulkanMemoryEventData> events;
-    SetVulkanMemoryEventHookForTesting([&events](const VulkanMemoryEventData& event) {
-        if (event.operation == perfetto::protos::pbzero::VulkanMemoryEvent::OP_BIND) events.push_back(event);
-    });
+    CaptureEvents(perfetto::protos::pbzero::VulkanMemoryEvent::OP_BIND);
+    const std::vector<VulkanMemoryEventData>& events = events_;
 
     VkMemoryAllocateInfo alloc_info = {};
     alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -317,7 +332,8 @@ TEST_F(DeviceMemoryReportDispatchTests, CreateImageSkipsMemoryRequirementsForAnd
     ASSERT_EQ(events.size(), 1u);
     EXPECT_EQ(events[0].object_handle, AsObjectHandle(image));
     EXPECT_EQ(events[0].memory_size, 10592256u);
-    EXPECT_STREQ(events[0].cluster, "color_render_target");
+    EXPECT_EQ(events[0].usage_flags,
+              std::optional<uint64_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
 
     // Also verify the Vulkan 1.0 vkBindImageMemory path queries requirements only after binding.
     VkImage image_v1 = VK_NULL_HANDLE;
@@ -475,23 +491,62 @@ TEST_F(DeviceMemoryReportDispatchTests, AllocateMemoryKeysReportedAllocationByRe
     // from the one vkAllocateMemory returns, which is the one vkBind*Memory then uses.
     FakeDevice device;
     DeviceMemoryReport::Get().SetHasMemoryReportCallback(device.handle(), true);
+    VkPhysicalDeviceMemoryProperties memory_properties = {};
+    memory_properties.memoryTypeCount = 1;
+    memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    DeviceMemoryReport::Get().SetDeviceMemoryProperties(device.handle(), memory_properties);
     g_stub_reports_allocations = true;
     g_stub_reported_handle_xor = 0xF0000000;
     g_buffer_requirements_size = 4096;
+    CaptureEvents(perfetto::protos::pbzero::VulkanMemoryEvent::OP_CREATE);
+    const std::vector<VulkanMemoryEventData>& creates = events_;
 
     VkMemoryAllocateInfo alloc_info = {};
     alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     alloc_info.allocationSize = 65536;
+    alloc_info.memoryTypeIndex = 0;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     ASSERT_EQ(vkAllocateMemory(device.handle(), &alloc_info, nullptr, &memory), VK_SUCCESS);
     VkBuffer buffer = MakeHandle<VkBuffer>(0xB9001);
     ASSERT_EQ(vkBindBufferMemory(device.handle(), buffer, memory, 0), VK_SUCCESS);
+    SetVulkanMemoryEventHookForTesting({});
 
     auto allocation = DeviceMemoryReportTestPeer::FindAllocation(AsObjectHandle(memory));
     ASSERT_TRUE(allocation.has_value());
     EXPECT_EQ(allocation->total_size, 65536u);
     EXPECT_EQ(allocation->sub_allocations.size(), 1u);
     EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAllocation(AsObjectHandle(memory) ^ g_stub_reported_handle_xor).has_value());
+    // The live CREATE carries the memory type's property flags, which Trace Processor needs to
+    // classify the buffers bound into the allocation.
+    ASSERT_EQ(creates.size(), 1u);
+    EXPECT_EQ(creates[0].device_memory, AsObjectHandle(memory));
+    EXPECT_EQ(creates[0].memory_property_flags,
+              static_cast<uint32_t>(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+}
+
+TEST_F(DeviceMemoryReportDispatchTests, AllocateMemoryWithoutReportCallbackCarriesPropertyFlags) {
+    // Without VK_EXT_device_memory_report, the layer emits the CREATE itself from vkAllocateMemory.
+    FakeDevice device;
+    VkPhysicalDeviceMemoryProperties memory_properties = {};
+    memory_properties.memoryTypeCount = 2;
+    memory_properties.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+    DeviceMemoryReport::Get().SetDeviceMemoryProperties(device.handle(), memory_properties);
+    CaptureEvents(perfetto::protos::pbzero::VulkanMemoryEvent::OP_CREATE);
+    const std::vector<VulkanMemoryEventData>& creates = events_;
+
+    VkMemoryAllocateInfo alloc_info = {};
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.allocationSize = 8192;
+    alloc_info.memoryTypeIndex = 1;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    ASSERT_EQ(vkAllocateMemory(device.handle(), &alloc_info, nullptr, &memory), VK_SUCCESS);
+    SetVulkanMemoryEventHookForTesting({});
+
+    ASSERT_EQ(creates.size(), 1u);
+    EXPECT_EQ(creates[0].device_memory, AsObjectHandle(memory));
+    EXPECT_EQ(creates[0].memory_size, 8192u);
+    EXPECT_EQ(creates[0].memory_property_flags,
+              static_cast<uint32_t>(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT));
 }
 
 TEST_F(DeviceMemoryReportDispatchTests, DoesNotProvideDebugNamingEntryPoints) {

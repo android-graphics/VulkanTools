@@ -1,7 +1,7 @@
 #ifndef LAYERSVT_PERFETTO_HELPERS_H
 #define LAYERSVT_PERFETTO_HELPERS_H
 
-#include "perfetto.h"
+#include "perfetto_sdk.h"
 
 // Define categories used for Perfetto tracing.
 // These static strings are registered with Perfetto at initialization time.

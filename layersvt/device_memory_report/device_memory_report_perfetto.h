@@ -16,10 +16,11 @@
 #ifndef LAYERSVT_DEVICE_MEMORY_REPORT_PERFETTO_H
 #define LAYERSVT_DEVICE_MEMORY_REPORT_PERFETTO_H
 
-#include "perfetto/perfetto.h"
+#include "perfetto/perfetto_sdk.h"
 #include <vulkan/vulkan.h>
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 /**
  * @brief Name of the Perfetto data source the layer emits VulkanMemoryEvent packets on.
@@ -35,9 +36,11 @@ inline constexpr const char* kVulkanMemoryTrackerDataSourceName = "vulkan.memory
  *
  * Serialized as a TracePacket carrying a VulkanMemoryEvent with:
  *   - source, operation, device_memory, object_handle and memory_size as given here;
- *   - timestamp (also the packet timestamp) and pid;
- *   - interned annotations: "cluster" (string) always, "tid" (int) always, "offset" (int) on
- *     OP_BIND / OP_DESTROY_BOUND when non-zero, and "object_type" (int) on SOURCE_DRIVER only.
+ *   - timestamp (also the packet timestamp), pid and native tid;
+ *   - native offset on OP_BIND / OP_DESTROY_BOUND when non-zero;
+ *   - native memory_property_flags on SOURCE_DEVICE_MEMORY OP_CREATE when non-zero;
+ *   - native usage_flags when present;
+ *   - interned annotation "object_type" (int) on SOURCE_DRIVER only.
  */
 struct VulkanMemoryEventData {
     using Event = perfetto::protos::pbzero::VulkanMemoryEvent;
@@ -54,8 +57,10 @@ struct VulkanMemoryEventData {
     VkDeviceSize offset = 0;
     /** VkObjectType of the driver allocation; only emitted on SOURCE_DRIVER. */
     VkObjectType object_type = VK_OBJECT_TYPE_UNKNOWN;
-    /** Cluster name. Must point to a string that outlives the call (in practice, a literal). */
-    const char* cluster = "unbound_memory";
+    /** VkMemoryPropertyFlags of a VkDeviceMemory allocation; only emitted on SOURCE_DEVICE_MEMORY OP_CREATE, when non-zero. */
+    uint32_t memory_property_flags = 0;
+    /** The owning resource's VkBufferUsageFlags / VkImageUsageFlags, when known, for Perfetto-side usage clustering. */
+    std::optional<uint64_t> usage_flags;
 };
 
 /** @brief Target for EmitVulkanMemoryEvent meaning "every active instance that finished its replay". */

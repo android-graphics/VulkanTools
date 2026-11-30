@@ -16,7 +16,7 @@
 #ifndef LAYERSVT_DEBUG_MARKER_PERFETTO_H
 #define LAYERSVT_DEBUG_MARKER_PERFETTO_H
 
-#include "perfetto/perfetto.h"
+#include "perfetto/perfetto_sdk.h"
 
 // Define categories used for Perfetto tracing in DebugMarker layer.
 PERFETTO_DEFINE_CATEGORIES(

@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <thread>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,9 +42,10 @@ struct ExpectedEvent {
     uint64_t device_memory;
     uint64_t object_handle;
     uint64_t memory_size;
-    std::string cluster;
     VkDeviceSize offset = 0;
     VkObjectType object_type = VK_OBJECT_TYPE_UNKNOWN;
+    uint32_t memory_property_flags = 0;
+    std::optional<uint64_t> usage_flags;
 };
 
 static void ExpectEvents(const std::vector<VulkanMemoryEventData>& actual, const std::vector<ExpectedEvent>& expected) {
@@ -55,11 +57,12 @@ static void ExpectEvents(const std::vector<VulkanMemoryEventData>& actual, const
         EXPECT_EQ(actual[i].device_memory, expected[i].device_memory);
         EXPECT_EQ(actual[i].object_handle, expected[i].object_handle);
         EXPECT_EQ(actual[i].memory_size, expected[i].memory_size);
-        EXPECT_STREQ(actual[i].cluster, expected[i].cluster.c_str());
         EXPECT_EQ(actual[i].offset, expected[i].offset);
         if (expected[i].source == Event::SOURCE_DRIVER) {
             EXPECT_EQ(actual[i].object_type, expected[i].object_type);
         }
+        EXPECT_EQ(actual[i].memory_property_flags, expected[i].memory_property_flags);
+        EXPECT_EQ(actual[i].usage_flags, expected[i].usage_flags);
         EXPECT_NE(actual[i].timestamp, 0u);
     }
 }
@@ -206,12 +209,12 @@ TEST_F(DeviceMemoryReportTests, EmitAllocationEvents) {
 
     // A FREE reports the size the allocation was created with, not the size in the callback.
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, 0x5000, 0x5000, 1024 * 1024, "unbound_memory"},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, 0x5000, 0x5000, 1024 * 1024, "unbound_memory"},
-        {Event::SOURCE_DRIVER, Event::OP_CREATE, 0x1000, 0x5000, 2048, "driver", 0, VK_OBJECT_TYPE_BUFFER},
-        {Event::SOURCE_DRIVER, Event::OP_DESTROY, 0x1000, 0x5000, 2048, "driver", 0, VK_OBJECT_TYPE_BUFFER},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, 0x5678, 0x5678, 4096, "unbound_memory"},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, 0x5678, 0x5678, 4096, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, 0x5000, 0x5000, 1024 * 1024},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, 0x5000, 0x5000, 1024 * 1024},
+        {Event::SOURCE_DRIVER, Event::OP_CREATE, 0x1000, 0x5000, 2048, 0, VK_OBJECT_TYPE_BUFFER},
+        {Event::SOURCE_DRIVER, Event::OP_DESTROY, 0x1000, 0x5000, 2048, 0, VK_OBJECT_TYPE_BUFFER},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, 0x5678, 0x5678, 4096},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, 0x5678, 0x5678, 4096},
     });
 }
 
@@ -260,19 +263,19 @@ TEST_F(DeviceMemoryReportTests, BufferImageBindingAndCallbackSuppression) {
     // Bindings recorded before the allocation was reported are emitted at bind time, and the
     // allocation's free removes them. The suppressed fallback allocation emits nothing.
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_BUFFER, Event::OP_BIND, memory_handle, buffer_handle, 1024, "geometry_mesh"},
-        {Event::SOURCE_IMAGE, Event::OP_BIND, memory_handle, image_handle, 2048, "color_render_target", 1024},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, memory_handle, memory_handle, 4096, "unbound_memory"},
-        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, memory_handle, buffer_handle, 1024, "geometry_mesh"},
-        {Event::SOURCE_IMAGE, Event::OP_DESTROY_BOUND, memory_handle, image_handle, 2048, "color_render_target", 1024},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, memory_handle, memory_handle, 4096, "unbound_memory"},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, 0xEF01, 0xEF01, 8192, "unbound_memory"},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, 0xEF01, 0xEF01, 8192, "unbound_memory"},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, memory_handle, buffer_handle, 1024, 0, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_IMAGE, Event::OP_BIND, memory_handle, image_handle, 2048, 1024, VK_OBJECT_TYPE_UNKNOWN, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, memory_handle, memory_handle, 4096},
+        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, memory_handle, buffer_handle, 1024, 0, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_IMAGE, Event::OP_DESTROY_BOUND, memory_handle, image_handle, 2048, 1024, VK_OBJECT_TYPE_UNKNOWN, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, memory_handle, memory_handle, 4096},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, 0xEF01, 0xEF01, 8192},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, 0xEF01, 0xEF01, 8192},
     });
 }
 
 TEST_F(DeviceMemoryReportTests, UsageTypeBreakdown) {
-    TEST_DESCRIPTION("Test automatic usage type classification for granular image and buffer usage categories");
+    TEST_DESCRIPTION("Test that bindings carry each image and buffer's usage flags, for Trace Processor to classify");
 
     InitializeDeviceMemoryReportPerfetto();
 
@@ -321,9 +324,8 @@ TEST_F(DeviceMemoryReportTests, UsageTypeBreakdown) {
     cb_data.objectType = VK_OBJECT_TYPE_DEVICE_MEMORY;
     cb_data.objectHandle = mem_handle;
     DeviceMemoryReport::MemoryReportCallback(&cb_data, nullptr);
-    DeviceMemoryReport::Get().SetAllocationMemoryProperties(mem_handle, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
 
-    // Bind images and buffers to test usage categorization and track transitions
+    // Bind images and buffers, each of which carries its usage flags.
     DeviceMemoryReport::Get().OnBindImageMemory(color_img, mem_handle, 0);
     DeviceMemoryReport::Get().OnBindImageMemory(depth_img, mem_handle, 65536);
     DeviceMemoryReport::Get().OnBindImageMemory(sampled_img, mem_handle, 131072);
@@ -355,27 +357,34 @@ TEST_F(DeviceMemoryReportTests, UsageTypeBreakdown) {
     DeviceMemoryReport::Get().OnDestroyObject(storage_buf, VK_OBJECT_TYPE_BUFFER);
     DeviceMemoryReport::Get().OnDestroyObject(indirect_buf, VK_OBJECT_TYPE_BUFFER);
 
-    // Every binding is published under its usage cluster, both when bound and when the free removes
-    // it. Destroying the already-unbound resources emits nothing more.
-    const std::vector<std::pair<uint64_t, std::string>> expected_clusters = {
-        {color_img, "color_render_target"},   {depth_img, "depth_stencil_target"}, {sampled_img, "static_texture"},
-        {storage_img, "storage_compute_image"}, {transient_img, "transient_memoryless"}, {vtx_buf, "geometry_mesh"},
-        {idx_buf, "geometry_mesh"},           {ubo_buf, "uniform_constants"},     {staging_buf, "staging_transfer"},
-        {storage_buf, "compute_storage"},     {indirect_buf, "indirect_gpu_driven"},
+    // Every binding carries its resource's usage_flags, both when bound and when the free removes it.
+    // Destroying the already-unbound resources emits nothing more.
+    const std::vector<std::pair<uint64_t, uint64_t>> expected_usages = {
+        {color_img, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
+        {depth_img, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT},
+        {sampled_img, VK_IMAGE_USAGE_SAMPLED_BIT},
+        {storage_img, VK_IMAGE_USAGE_STORAGE_BIT},
+        {transient_img, VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT},
+        {vtx_buf, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {idx_buf, VK_BUFFER_USAGE_INDEX_BUFFER_BIT},
+        {ubo_buf, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT},
+        {staging_buf, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT},
+        {storage_buf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT},
+        {indirect_buf, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT},
     };
     const std::vector<VulkanMemoryEventData> events = TakeEvents();
-    ASSERT_EQ(events.size(), 2 + 2 * expected_clusters.size());
+    ASSERT_EQ(events.size(), 2 + 2 * expected_usages.size());
     EXPECT_EQ(events.front().operation, Event::OP_CREATE);
     EXPECT_EQ(events.back().operation, Event::OP_DESTROY);
-    for (size_t i = 0; i < expected_clusters.size(); ++i) {
+    for (size_t i = 0; i < expected_usages.size(); ++i) {
         const VulkanMemoryEventData& bind = events[1 + i];
-        const VulkanMemoryEventData& unbind = events[1 + expected_clusters.size() + i];
+        const VulkanMemoryEventData& unbind = events[1 + expected_usages.size() + i];
         EXPECT_EQ(bind.operation, Event::OP_BIND);
         EXPECT_EQ(unbind.operation, Event::OP_DESTROY_BOUND);
-        EXPECT_EQ(bind.object_handle, expected_clusters[i].first);
-        EXPECT_EQ(unbind.object_handle, expected_clusters[i].first);
-        EXPECT_STREQ(bind.cluster, expected_clusters[i].second.c_str());
-        EXPECT_STREQ(unbind.cluster, expected_clusters[i].second.c_str());
+        EXPECT_EQ(bind.object_handle, expected_usages[i].first);
+        EXPECT_EQ(unbind.object_handle, expected_usages[i].first);
+        EXPECT_EQ(bind.usage_flags, std::optional<uint64_t>(expected_usages[i].second));
+        EXPECT_EQ(unbind.usage_flags, std::optional<uint64_t>(expected_usages[i].second));
         EXPECT_EQ(bind.source, i < 5 ? Event::SOURCE_IMAGE : Event::SOURCE_BUFFER);
     }
 }
@@ -447,14 +456,14 @@ TEST_F(DeviceMemoryReportTests, MemoryAliasingAndOverlap) {
     // Overlapping bindings are each published with their full (clamped) size and offset; consumers
     // compute the slab's bound footprint as the union of the live bindings' ranges.
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, mem_handle, mem_handle, 10000, "unbound_memory"},
-        {Event::SOURCE_IMAGE, Event::OP_BIND, mem_handle, image_a, 4000, "color_render_target"},
-        {Event::SOURCE_IMAGE, Event::OP_BIND, mem_handle, image_b, 4000, "static_texture", 2000},
-        {Event::SOURCE_BUFFER, Event::OP_BIND, mem_handle, buffer_c, 1500, "geometry_mesh", 8000},
-        {Event::SOURCE_IMAGE, Event::OP_DESTROY_BOUND, mem_handle, image_a, 4000, "color_render_target"},
-        {Event::SOURCE_IMAGE, Event::OP_DESTROY_BOUND, mem_handle, image_b, 4000, "static_texture", 2000},
-        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, mem_handle, buffer_c, 1500, "geometry_mesh", 8000},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, mem_handle, mem_handle, 10000, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, mem_handle, mem_handle, 10000},
+        {Event::SOURCE_IMAGE, Event::OP_BIND, mem_handle, image_a, 4000, 0, VK_OBJECT_TYPE_UNKNOWN, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
+        {Event::SOURCE_IMAGE, Event::OP_BIND, mem_handle, image_b, 4000, 2000, VK_OBJECT_TYPE_UNKNOWN, 0, VK_IMAGE_USAGE_SAMPLED_BIT},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, mem_handle, buffer_c, 1500, 8000, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_IMAGE, Event::OP_DESTROY_BOUND, mem_handle, image_a, 4000, 0, VK_OBJECT_TYPE_UNKNOWN, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
+        {Event::SOURCE_IMAGE, Event::OP_DESTROY_BOUND, mem_handle, image_b, 4000, 2000, VK_OBJECT_TYPE_UNKNOWN, 0, VK_IMAGE_USAGE_SAMPLED_BIT},
+        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, mem_handle, buffer_c, 1500, 8000, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, mem_handle, mem_handle, 10000},
     });
 }
 
@@ -508,83 +517,15 @@ TEST_F(DeviceMemoryReportTests, BindingsAreClampedToTheirAllocation) {
     // corrected after its CREATE: the overhanging ones are removed and the parts that lie within the
     // allocation are bound again.
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, 0xE001, 0xE001, 16000, "unbound_memory"},
-        {Event::SOURCE_BUFFER, Event::OP_BIND, 0xE001, 0xE101, 4000, "geometry_mesh", 12000},
-        {Event::SOURCE_BUFFER, Event::OP_BIND, 0xE002, 0xE103, 4000, "geometry_mesh", 8000},
-        {Event::SOURCE_BUFFER, Event::OP_BIND, 0xE002, 0xE104, 1000, "geometry_mesh", 12000},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, 0xE002, 0xE002, 10000, "unbound_memory"},
-        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, 0xE002, 0xE103, 4000, "geometry_mesh", 8000},
-        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, 0xE002, 0xE104, 1000, "geometry_mesh", 12000},
-        {Event::SOURCE_BUFFER, Event::OP_BIND, 0xE002, 0xE103, 2000, "geometry_mesh", 8000},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, 0xE001, 0xE001, 16000},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, 0xE001, 0xE101, 4000, 12000, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, 0xE002, 0xE103, 4000, 8000, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, 0xE002, 0xE104, 1000, 12000, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, 0xE002, 0xE002, 10000},
+        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, 0xE002, 0xE103, 4000, 8000, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, 0xE002, 0xE104, 1000, 12000, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, 0xE002, 0xE103, 2000, 8000, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
     });
-}
-
-TEST_F(DeviceMemoryReportTests, ClusterClassificationFunctions) {
-    TEST_DESCRIPTION("Test cluster classification for buffer and image usages with memory properties");
-
-    // Buffer clusters
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT), "staging_transfer");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "staging_transfer");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT), "staging_transfer");
-    // Staging without host-visible property falls through to general_buffer
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0), "general_buffer");
-    // Host-visible functional buffers should NOT be misclassified as staging
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT), "geometry_mesh");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT), "geometry_mesh");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT), "uniform_constants");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT), "uniform_constants");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT), "compute_storage");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT), "compute_storage");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT), "indirect_gpu_driven");
-
-    // Ray tracing
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, 0), "ray_tracing");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 0), "ray_tracing");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR, 0), "ray_tracing");
-
-    // Indirect GPU driven
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, 0), "indirect_gpu_driven");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT, 0), "indirect_gpu_driven");
-
-    // Compute storage
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0), "compute_storage");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT, 0), "compute_storage");
-
-    // Uniform constants
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 0), "uniform_constants");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, 0), "uniform_constants");
-
-    // Geometry mesh
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 0), "geometry_mesh");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_INDEX_BUFFER_BIT, 0), "geometry_mesh");
-
-    // Transform feedback
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT, 0), "transform_feedback");
-    EXPECT_STREQ(GetBufferCluster(VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT, 0), "transform_feedback");
-
-    // General buffer
-    EXPECT_STREQ(GetBufferCluster(0, 0), "general_buffer");
-
-    // Image clusters
-    // Transient memoryless
-    EXPECT_STREQ(GetImageCluster(VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT, 0), "transient_memoryless");
-    EXPECT_STREQ(GetImageCluster(0, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT), "transient_memoryless");
-
-    // Storage compute image
-    EXPECT_STREQ(GetImageCluster(VK_IMAGE_USAGE_STORAGE_BIT, 0), "storage_compute_image");
-
-    // Depth stencil target
-    EXPECT_STREQ(GetImageCluster(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0), "depth_stencil_target");
-
-    // Color render target
-    EXPECT_STREQ(GetImageCluster(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0), "color_render_target");
-    EXPECT_STREQ(GetImageCluster(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0), "color_render_target");
-
-    // Static texture
-    EXPECT_STREQ(GetImageCluster(VK_IMAGE_USAGE_SAMPLED_BIT, 0), "static_texture");
-
-    // General image
-    EXPECT_STREQ(GetImageCluster(0, 0), "general_image");
 }
 
 TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
@@ -609,8 +550,6 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     driver_callback_data.objectHandle = shared_handle;
     DeviceMemoryReport::MemoryReportCallback(&driver_callback_data, nullptr);
 
-    // Driver allocation with image handle should be attributed to the color_render_target track
-
     // Clean up driver allocation
     driver_callback_data.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&driver_callback_data, nullptr);
@@ -626,21 +565,19 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     application_callback_data.objectHandle = shared_handle;
     DeviceMemoryReport::MemoryReportCallback(&application_callback_data, nullptr);
 
-    // Application allocation should be classified as unbound_memory, NOT color_render_target
-
     // Clean up application allocation and resource
     application_callback_data.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&application_callback_data, nullptr);
 
     DeviceMemoryReport::Get().OnDestroyObject(shared_handle, VK_OBJECT_TYPE_IMAGE);
 
-    // Driver events carry the object type of the driver allocation; the application allocation is
-    // "unbound_memory" even though its handle matches the image.
+    // Driver events carry the object type and usage_flags of the resource; the application allocation has
+    // no usage_flags even though its handle matches the image.
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DRIVER, Event::OP_CREATE, 0x8001, shared_handle, 4096, "color_render_target", 0, VK_OBJECT_TYPE_IMAGE},
-        {Event::SOURCE_DRIVER, Event::OP_DESTROY, 0x8001, shared_handle, 4096, "color_render_target", 0, VK_OBJECT_TYPE_IMAGE},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, shared_handle, shared_handle, 8192, "unbound_memory"},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, shared_handle, shared_handle, 8192, "unbound_memory"},
+        {Event::SOURCE_DRIVER, Event::OP_CREATE, 0x8001, shared_handle, 4096, 0, VK_OBJECT_TYPE_IMAGE, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
+        {Event::SOURCE_DRIVER, Event::OP_DESTROY, 0x8001, shared_handle, 4096, 0, VK_OBJECT_TYPE_IMAGE, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, shared_handle, shared_handle, 8192},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, shared_handle, shared_handle, 8192},
     });
 
     // Case 3: Driver allocation arrives before OnCreateBuffer (tests re-attribution)
@@ -655,18 +592,18 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     buffer_callback_data.objectHandle = buffer_handle;
     DeviceMemoryReport::MemoryReportCallback(&buffer_callback_data, nullptr);
 
-    // Prior to OnCreateBuffer, the driver allocation is counted under driver
+    // Prior to OnCreateBuffer, the driver allocation has no usage_flags yet.
 
-    // When the buffer is created, the allocation is re-attributed to the geometry_mesh cluster
+    // When the buffer is created, the allocation is re-attributed with its buffer usage_flags.
     DeviceMemoryReport::Get().OnCreateBuffer(buffer_handle, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 4096);
     auto reattributed_buf_alloc = DeviceMemoryReportTestPeer::FindDriverAllocation(0x8003);
     ASSERT_TRUE(reattributed_buf_alloc.has_value());
-    EXPECT_STREQ(reattributed_buf_alloc->cluster_name, "geometry_mesh");
-    // Re-attribution is published as a DESTROY under the old cluster and a CREATE under the new one.
+    EXPECT_EQ(reattributed_buf_alloc->usage_flags, std::optional<uint64_t>(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT));
+    // Re-attribution is published as a DESTROY without usage_flags and a CREATE with the resource's usage_flags.
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DRIVER, Event::OP_CREATE, 0x8003, buffer_handle, 4096, "driver", 0, VK_OBJECT_TYPE_BUFFER},
-        {Event::SOURCE_DRIVER, Event::OP_DESTROY, 0x8003, buffer_handle, 4096, "driver", 0, VK_OBJECT_TYPE_BUFFER},
-        {Event::SOURCE_DRIVER, Event::OP_CREATE, 0x8003, buffer_handle, 4096, "geometry_mesh", 0, VK_OBJECT_TYPE_BUFFER},
+        {Event::SOURCE_DRIVER, Event::OP_CREATE, 0x8003, buffer_handle, 4096, 0, VK_OBJECT_TYPE_BUFFER},
+        {Event::SOURCE_DRIVER, Event::OP_DESTROY, 0x8003, buffer_handle, 4096, 0, VK_OBJECT_TYPE_BUFFER},
+        {Event::SOURCE_DRIVER, Event::OP_CREATE, 0x8003, buffer_handle, 4096, 0, VK_OBJECT_TYPE_BUFFER, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
     });
 
     // Clean up
@@ -690,7 +627,7 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     DeviceMemoryReport::Get().OnCreateImage(image_handle, VK_IMAGE_USAGE_SAMPLED_BIT);
     auto reattributed_img_alloc = DeviceMemoryReportTestPeer::FindDriverAllocation(0x8004);
     ASSERT_TRUE(reattributed_img_alloc.has_value());
-    EXPECT_STREQ(reattributed_img_alloc->cluster_name, "static_texture");
+    EXPECT_EQ(reattributed_img_alloc->usage_flags, std::optional<uint64_t>(VK_IMAGE_USAGE_SAMPLED_BIT));
 
     image_callback_data.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&image_callback_data, nullptr);
@@ -712,8 +649,8 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     DeviceMemoryReport::MemoryReportCallback(&dup_cb, nullptr);
     // A second ALLOCATE for a live memoryObjectId retires the first allocation before creating the new one.
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DRIVER, Event::OP_DESTROY, 0x8005, 0xF004, 4096, "driver", 0, VK_OBJECT_TYPE_COMMAND_POOL},
-        {Event::SOURCE_DRIVER, Event::OP_CREATE, 0x8005, 0xF004, 2048, "driver", 0, VK_OBJECT_TYPE_COMMAND_POOL},
+        {Event::SOURCE_DRIVER, Event::OP_DESTROY, 0x8005, 0xF004, 4096, 0, VK_OBJECT_TYPE_COMMAND_POOL},
+        {Event::SOURCE_DRIVER, Event::OP_CREATE, 0x8005, 0xF004, 2048, 0, VK_OBJECT_TYPE_COMMAND_POOL},
     });
 
     dup_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
@@ -733,13 +670,13 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     ASSERT_TRUE(unknown_alloc.has_value());
     EXPECT_TRUE(unknown_alloc->is_driver);
     EXPECT_EQ(unknown_alloc->object_type, VK_OBJECT_TYPE_UNKNOWN);
-    EXPECT_STREQ(unknown_alloc->cluster_name, "driver");
+    EXPECT_FALSE(unknown_alloc->usage_flags.has_value());
 
     unknown_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&unknown_cb, nullptr);
 
     // Case 7: Driver VK_OBJECT_TYPE_IMAGE allocation whose objectHandle collides with an existing VkBuffer
-    // before OnCreateImage must not inherit the buffer's usage cluster.
+    // before OnCreateImage must not inherit the buffer's usage flags.
     uint64_t cross_type_handle = 0xF005;
     DeviceMemoryReport::Get().OnCreateBuffer(cross_type_handle, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 4096);
     TakeEvents();
@@ -757,8 +694,8 @@ TEST_F(DeviceMemoryReportTests, DriverVsAppUnboundMemoryAttribution) {
     DeviceMemoryReport::MemoryReportCallback(&cross_type_cb, nullptr);
     std::vector<VulkanMemoryEventData> cross_type_events = TakeEvents();
     ASSERT_EQ(cross_type_events.size(), 2u);
-    EXPECT_STREQ(cross_type_events[0].cluster, "driver");
-    EXPECT_STREQ(cross_type_events[1].cluster, "driver");
+    EXPECT_FALSE(cross_type_events[0].usage_flags.has_value());
+    EXPECT_FALSE(cross_type_events[1].usage_flags.has_value());
     DeviceMemoryReport::Get().OnDestroyObject(cross_type_handle, VK_OBJECT_TYPE_BUFFER);
 }
 
@@ -802,7 +739,7 @@ TEST_F(DeviceMemoryReportTests, DriverMemoryObjectIdCollidingWithAppHandle) {
     ASSERT_TRUE(driver_alloc.has_value());
     EXPECT_TRUE(driver_alloc->is_driver);
     EXPECT_EQ(driver_alloc->total_size, 1024u);
-    EXPECT_STREQ(driver_alloc->cluster_name, "driver");
+    EXPECT_FALSE(driver_alloc->usage_flags.has_value());
 
     // Freeing the driver allocation leaves the application allocation intact.
     driver_cb.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
@@ -816,12 +753,12 @@ TEST_F(DeviceMemoryReportTests, DriverMemoryObjectIdCollidingWithAppHandle) {
     DeviceMemoryReport::Get().OnDestroyObject(buffer_handle, VK_OBJECT_TYPE_BUFFER);
 
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, colliding_value, colliding_value, 8192, "unbound_memory"},
-        {Event::SOURCE_BUFFER, Event::OP_BIND, colliding_value, buffer_handle, 4096, "geometry_mesh"},
-        {Event::SOURCE_DRIVER, Event::OP_CREATE, colliding_value, 0xF103, 1024, "driver", 0, VK_OBJECT_TYPE_COMMAND_POOL},
-        {Event::SOURCE_DRIVER, Event::OP_DESTROY, colliding_value, 0xF103, 1024, "driver", 0, VK_OBJECT_TYPE_COMMAND_POOL},
-        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, colliding_value, buffer_handle, 4096, "geometry_mesh"},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, colliding_value, colliding_value, 8192, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, colliding_value, colliding_value, 8192},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, colliding_value, buffer_handle, 4096, 0, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_DRIVER, Event::OP_CREATE, colliding_value, 0xF103, 1024, 0, VK_OBJECT_TYPE_COMMAND_POOL},
+        {Event::SOURCE_DRIVER, Event::OP_DESTROY, colliding_value, 0xF103, 1024, 0, VK_OBJECT_TYPE_COMMAND_POOL},
+        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, colliding_value, buffer_handle, 4096, 0, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, colliding_value, colliding_value, 8192},
     });
 }
 
@@ -880,12 +817,12 @@ TEST_F(DeviceMemoryReportTests, BufferAndImageWithCollidingHandlesAreTrackedInde
     DeviceMemoryReport::Get().OnDestroyObject(shared_handle, VK_OBJECT_TYPE_IMAGE);
 
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, memory_handle, memory_handle, 16384, "unbound_memory"},
-        {Event::SOURCE_BUFFER, Event::OP_BIND, memory_handle, shared_handle, 4096, "geometry_mesh"},
-        {Event::SOURCE_IMAGE, Event::OP_BIND, memory_handle, shared_handle, 8192, "static_texture", 4096},
-        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, memory_handle, shared_handle, 4096, "geometry_mesh"},
-        {Event::SOURCE_IMAGE, Event::OP_DESTROY_BOUND, memory_handle, shared_handle, 8192, "static_texture", 4096},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, memory_handle, memory_handle, 16384, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, memory_handle, memory_handle, 16384},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, memory_handle, shared_handle, 4096, 0, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_IMAGE, Event::OP_BIND, memory_handle, shared_handle, 8192, 4096, VK_OBJECT_TYPE_UNKNOWN, 0, VK_IMAGE_USAGE_SAMPLED_BIT},
+        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, memory_handle, shared_handle, 4096, 0, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_IMAGE, Event::OP_DESTROY_BOUND, memory_handle, shared_handle, 8192, 4096, VK_OBJECT_TYPE_UNKNOWN, 0, VK_IMAGE_USAGE_SAMPLED_BIT},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, memory_handle, memory_handle, 16384},
     });
 }
 
@@ -922,7 +859,7 @@ TEST_F(DeviceMemoryReportTests, MemoryReportSnapshotDump) {
     EXPECT_EQ(allocation->total_size, 16384u);
     EXPECT_EQ(allocation->sub_allocations.size(), 2u);
 
-    // A driver allocation is replayed under its resolved cluster, and a placeholder allocation whose
+    // A driver allocation is replayed with its resolved usage_flags, and a placeholder allocation whose
     // size is not known yet is not replayed.
     VkDeviceMemoryReportCallbackDataEXT driver_data = callback_data;
     driver_data.memoryObjectId = 0x7001;
@@ -943,12 +880,12 @@ TEST_F(DeviceMemoryReportTests, MemoryReportSnapshotDump) {
     const size_t app_create = replay[0].source == Event::SOURCE_DEVICE_MEMORY ? 0 : 1;
     const size_t driver_create = app_create == 0 ? 3 : 0;
     ExpectEvents({replay.begin() + app_create, replay.begin() + app_create + 3}, {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, memory_handle, memory_handle, 16384, "unbound_memory"},
-        {Event::SOURCE_BUFFER, Event::OP_BIND, memory_handle, buffer_handle, 4096, "compute_storage"},
-        {Event::SOURCE_IMAGE, Event::OP_BIND, memory_handle, image_handle, 4096, "color_render_target", 4096},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, memory_handle, memory_handle, 16384},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, memory_handle, buffer_handle, 4096, 0, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT},
+        {Event::SOURCE_IMAGE, Event::OP_BIND, memory_handle, image_handle, 4096, 4096, VK_OBJECT_TYPE_UNKNOWN, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
     });
     ExpectEvents({replay[driver_create]}, {
-        {Event::SOURCE_DRIVER, Event::OP_CREATE, 0x7001, image_handle, 512, "color_render_target", 0, VK_OBJECT_TYPE_IMAGE},
+        {Event::SOURCE_DRIVER, Event::OP_CREATE, 0x7001, image_handle, 512, 0, VK_OBJECT_TYPE_IMAGE, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
     });
     // The whole replay carries a single timestamp.
     for (const VulkanMemoryEventData& event : replay) {
@@ -990,6 +927,14 @@ struct DecodedEvent {
     uint64_t device_memory = 0;
     uint64_t object_handle = 0;
     uint64_t memory_size = 0;
+    bool has_offset = false;
+    uint64_t offset = 0;
+    bool has_tid = false;
+    uint32_t tid = 0;
+    bool has_memory_property_flags = false;
+    uint32_t memory_property_flags = 0;
+    bool has_usage_flags = false;
+    uint64_t usage_flags = 0;
     std::map<std::string, int64_t> int_annotations;
     std::map<std::string, std::string> string_annotations;
 };
@@ -1054,6 +999,14 @@ class VulkanMemoryTrackerSession {
             decoded.device_memory = event.device_memory();
             decoded.object_handle = event.object_handle();
             decoded.memory_size = event.memory_size();
+            decoded.has_offset = event.has_offset();
+            decoded.offset = event.offset();
+            decoded.has_tid = event.has_tid();
+            decoded.tid = event.tid();
+            decoded.has_memory_property_flags = event.has_memory_property_flags();
+            decoded.memory_property_flags = event.memory_property_flags();
+            decoded.has_usage_flags = event.has_usage_flags();
+            decoded.usage_flags = event.usage_flags();
             for (auto annotation_it = event.annotations(); annotation_it; ++annotation_it) {
                 perfetto::protos::pbzero::VulkanMemoryEventAnnotation_Decoder annotation(*annotation_it);
                 const std::string key = interned.count(annotation.key_iid()) ? interned[annotation.key_iid()] : "<missing>";
@@ -1102,6 +1055,7 @@ TEST_F(DeviceMemoryReportTests, VulkanMemoryTrackerDataSourceEncoding) {
 
     // Live before the session starts, so replayed at its start.
     AllocateAppMemory(0xB001, 65536);
+    DeviceMemoryReport::Get().SetAllocationMemoryProperties(0xB001, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     DeviceMemoryReport::Get().OnCreateBuffer(0xB101, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 4096);
     DeviceMemoryReport::Get().OnBindBufferMemory(0xB101, 0xB001, 8192);
 
@@ -1122,8 +1076,9 @@ TEST_F(DeviceMemoryReportTests, VulkanMemoryTrackerDataSourceEncoding) {
         EXPECT_EQ(static_cast<uint64_t>(event.timestamp), event.packet_timestamp);
         EXPECT_NE(event.timestamp, 0);
         EXPECT_EQ(event.clock_id, static_cast<uint32_t>(kExpectedTraceClock));
-        EXPECT_EQ(event.string_annotations.size(), 1u);
-        EXPECT_EQ(event.int_annotations.count("tid"), 1u);
+        EXPECT_TRUE(event.string_annotations.empty());
+        EXPECT_TRUE(event.has_tid);
+        EXPECT_NE(event.tid, 0u);
     }
 
     // The replay (on the tracing thread) shares one timestamp.
@@ -1132,53 +1087,59 @@ TEST_F(DeviceMemoryReportTests, VulkanMemoryTrackerDataSourceEncoding) {
     EXPECT_EQ(events[0].device_memory, 0xB001u);
     EXPECT_EQ(events[0].object_handle, 0xB001u);
     EXPECT_EQ(events[0].memory_size, 65536u);
-    EXPECT_EQ(events[0].string_annotations.at("cluster"), "unbound_memory");
-    EXPECT_EQ(events[0].int_annotations.size(), 1u);
+    EXPECT_TRUE(events[0].has_memory_property_flags);
+    EXPECT_EQ(events[0].memory_property_flags, static_cast<uint32_t>(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+    EXPECT_FALSE(events[0].has_offset);
+    EXPECT_FALSE(events[0].has_usage_flags);
+    EXPECT_TRUE(events[0].int_annotations.empty());
     EXPECT_EQ(events[1].source, Event::SOURCE_BUFFER);
     EXPECT_EQ(events[1].operation, Event::OP_BIND);
     EXPECT_EQ(events[1].device_memory, 0xB001u);
     EXPECT_EQ(events[1].object_handle, 0xB101u);
     EXPECT_EQ(events[1].memory_size, 4096u);
-    EXPECT_EQ(events[1].string_annotations.at("cluster"), "geometry_mesh");
-    EXPECT_EQ(events[1].int_annotations.at("offset"), 8192);
+    EXPECT_TRUE(events[1].has_offset);
+    EXPECT_EQ(events[1].offset, 8192u);
+    EXPECT_TRUE(events[1].has_usage_flags);
+    EXPECT_EQ(events[1].usage_flags, static_cast<uint64_t>(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT));
+    EXPECT_TRUE(events[1].int_annotations.empty());
     EXPECT_EQ(events[1].timestamp, events[0].timestamp);
 
     // Live events, from this thread.
-    const int64_t tid = static_cast<int64_t>(perfetto::base::GetThreadId());
+    const uint32_t tid = static_cast<uint32_t>(perfetto::base::GetThreadId());
     EXPECT_EQ(events[2].source, Event::SOURCE_DRIVER);
     EXPECT_EQ(events[2].operation, Event::OP_CREATE);
     EXPECT_EQ(events[2].device_memory, 0xB201u);
     EXPECT_EQ(events[2].object_handle, 0xCAFEu);
     EXPECT_EQ(events[2].memory_size, 1024u);
-    EXPECT_EQ(events[2].string_annotations.at("cluster"), "driver");
+    EXPECT_EQ(events[2].tid, tid);
     EXPECT_EQ(events[2].int_annotations.at("object_type"), VK_OBJECT_TYPE_PIPELINE_CACHE);
-    EXPECT_EQ(events[2].int_annotations.at("tid"), tid);
+    EXPECT_EQ(events[2].int_annotations.size(), 1u);
+    EXPECT_FALSE(events[2].has_offset);
+    EXPECT_FALSE(events[2].has_usage_flags);
     EXPECT_GE(events[2].timestamp, events[1].timestamp);
     EXPECT_EQ(events[3].source, Event::SOURCE_BUFFER);
     EXPECT_EQ(events[3].operation, Event::OP_DESTROY_BOUND);
     EXPECT_EQ(events[3].object_handle, 0xB101u);
-    EXPECT_EQ(events[3].int_annotations.at("offset"), 8192);
-    EXPECT_EQ(events[3].int_annotations.at("tid"), tid);
-    EXPECT_EQ(events[3].int_annotations.count("object_type"), 0u);
+    EXPECT_TRUE(events[3].has_offset);
+    EXPECT_EQ(events[3].offset, 8192u);
+    EXPECT_TRUE(events[3].has_usage_flags);
+    EXPECT_EQ(events[3].usage_flags, static_cast<uint64_t>(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT));
+    EXPECT_EQ(events[3].tid, tid);
+    EXPECT_TRUE(events[3].int_annotations.empty());
 
     constexpr uint32_t kCleared = perfetto::protos::pbzero::TracePacket::SEQ_INCREMENTAL_STATE_CLEARED;
     constexpr uint32_t kNeeds = perfetto::protos::pbzero::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE;
     // The first packet of each sequence (replay thread, this thread) resets the incremental state,
-    // and every string is defined once per sequence, before or in the first packet that uses it,
-    // with iids starting at 1.
+    // and only the driver sequence interns a single key ("object_type").
     EXPECT_EQ(events[0].sequence_flags, kCleared);
     EXPECT_EQ(events[1].sequence_flags, kNeeds);
     EXPECT_EQ(events[2].sequence_flags, kCleared);
     EXPECT_EQ(events[3].sequence_flags, kNeeds);
-    const std::vector<std::pair<uint64_t, std::string>> first_strings = {{1, "cluster"}, {2, "unbound_memory"}, {3, "tid"}};
-    EXPECT_EQ(events[0].new_interned_strings, first_strings);
-    const std::vector<std::pair<uint64_t, std::string>> bind_strings = {{4, "geometry_mesh"}, {5, "offset"}};
-    EXPECT_EQ(events[1].new_interned_strings, bind_strings);
-    const std::vector<std::pair<uint64_t, std::string>> driver_strings = {
-        {1, "cluster"}, {2, "driver"}, {3, "tid"}, {4, "object_type"}};
+    EXPECT_TRUE(events[0].new_interned_strings.empty());
+    EXPECT_TRUE(events[1].new_interned_strings.empty());
+    const std::vector<std::pair<uint64_t, std::string>> driver_strings = {{1, "object_type"}};
     EXPECT_EQ(events[2].new_interned_strings, driver_strings);
-    const std::vector<std::pair<uint64_t, std::string>> unbind_strings = {{5, "geometry_mesh"}, {6, "offset"}};
-    EXPECT_EQ(events[3].new_interned_strings, unbind_strings);
+    EXPECT_TRUE(events[3].new_interned_strings.empty());
 }
 
 TEST_F(DeviceMemoryReportTests, VulkanMemoryTrackerDataSourceConfig) {
@@ -1248,7 +1209,7 @@ TEST_F(DeviceMemoryReportTests, PlaceholderBindingsAreReplayed) {
     DeviceMemoryReport::Get().ReplayLiveAllocations(0);
     ClearVulkanMemoryReplayDoneForTesting(0);
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_BUFFER, Event::OP_BIND, memory_handle, buffer_handle, 8192, "geometry_mesh"},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, memory_handle, buffer_handle, 8192, 0, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
     });
 }
 
@@ -1289,16 +1250,16 @@ TEST_F(DeviceMemoryReportTests, WrappedDeviceMemoryHandles) {
     EXPECT_EQ(allocation->sub_allocations.size(), 1u);
     EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAllocation(driver_handle).has_value());
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
-        {Event::SOURCE_BUFFER, Event::OP_BIND, wrapped_handle, buffer_handle, 8192, "geometry_mesh", 4096},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 65536},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, wrapped_handle, buffer_handle, 8192, 4096, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
     });
 
     // The replay at session start publishes the allocation and its binding.
     DeviceMemoryReport::Get().ReplayLiveAllocations(0);
     ClearVulkanMemoryReplayDoneForTesting(0);
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
-        {Event::SOURCE_BUFFER, Event::OP_BIND, wrapped_handle, buffer_handle, 8192, "geometry_mesh", 4096},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 65536},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, wrapped_handle, buffer_handle, 8192, 4096, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
     });
 
     // The FREE callback reports the driver's handle (possibly on another thread), which resolves
@@ -1307,8 +1268,8 @@ TEST_F(DeviceMemoryReportTests, WrappedDeviceMemoryHandles) {
     DeviceMemoryReport::MemoryReportCallback(&cb, nullptr);
     EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAllocation(wrapped_handle).has_value());
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, wrapped_handle, buffer_handle, 8192, "geometry_mesh", 4096},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
+        {Event::SOURCE_BUFFER, Event::OP_DESTROY_BOUND, wrapped_handle, buffer_handle, 8192, 4096, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, wrapped_handle, wrapped_handle, 65536},
     });
     // A callback the layer cannot attribute to a vkAllocateMemory call (another thread, or no call in
     // progress) is still keyed by the reported handle, as before; a binding made with the wrapped
@@ -1326,10 +1287,10 @@ TEST_F(DeviceMemoryReportTests, WrappedDeviceMemoryHandles) {
     ASSERT_EQ(replay.size(), 2u);
     const size_t bind_index = replay[0].operation == Event::OP_BIND ? 0 : 1;
     ExpectEvents({replay[bind_index]}, {
-        {Event::SOURCE_BUFFER, Event::OP_BIND, wrapped_handle, buffer_handle, 8192, "geometry_mesh"},
+        {Event::SOURCE_BUFFER, Event::OP_BIND, wrapped_handle, buffer_handle, 8192, 0, VK_OBJECT_TYPE_UNKNOWN, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
     });
     ExpectEvents({replay[1 - bind_index]}, {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, driver_handle, driver_handle, 65536, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, driver_handle, driver_handle, 65536},
     });
 }
 
@@ -1411,8 +1372,8 @@ TEST_F(DeviceMemoryReportTests, NestedAllocateMemoryCallsKeepTheirOwnReports) {
         DeviceMemoryReport::Get().OnAllocateMemory(device, reinterpret_cast<VkDeviceMemory>(outer_handle), 4096, 0);
     }
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, inner_handle, inner_handle, 8192, "unbound_memory"},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, outer_handle, outer_handle, 4096, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, inner_handle, inner_handle, 8192},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, outer_handle, outer_handle, 4096},
     });
 
     // Once both scopes have ended, reports are applied directly.
@@ -1420,7 +1381,7 @@ TEST_F(DeviceMemoryReportTests, NestedAllocateMemoryCallsKeepTheirOwnReports) {
         MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, 0xC603, 1024, 0xC703);
     DeviceMemoryReport::MemoryReportCallback(&direct_report, nullptr);
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, 0xC703, 0xC703, 1024, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, 0xC703, 0xC703, 1024},
     });
 }
 
@@ -1442,22 +1403,22 @@ TEST_F(DeviceMemoryReportTests, WrappedImportsSharingMemoryObjectId) {
     AllocateWithinCall(device, {first}, first_handle, 65536, 0);
     AllocateWithinCall(device, {second}, second_handle, 65536, 0);
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, first_handle, first_handle, 65536, "unbound_memory"},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, second_handle, second_handle, 65536, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, first_handle, first_handle, 65536},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, second_handle, second_handle, 65536},
     });
 
     // Unimporting the first leaves the second live.
     first.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT;
     DeviceMemoryReport::MemoryReportCallback(&first, nullptr);
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, first_handle, first_handle, 65536, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, first_handle, first_handle, 65536},
     });
     EXPECT_TRUE(DeviceMemoryReportTestPeer::FindAllocation(second_handle).has_value());
 
     second.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT;
     DeviceMemoryReport::MemoryReportCallback(&second, nullptr);
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, second_handle, second_handle, 65536, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, second_handle, second_handle, 65536},
     });
     EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAppHandleForReportedHandle(0xD701).has_value());
     EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAppHandleForReportedHandle(0xD702).has_value());
@@ -1483,15 +1444,15 @@ TEST_F(DeviceMemoryReportTests, UnwrappedImportsSharingMemoryObjectId) {
     second.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT;
     DeviceMemoryReport::MemoryReportCallback(&second, nullptr);
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, 0xD711, 0xD711, 4096, "unbound_memory"},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, 0xD712, 0xD712, 4096, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, 0xD711, 0xD711, 4096},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, 0xD712, 0xD712, 4096},
     });
 }
 
 TEST_F(DeviceMemoryReportTests, StaleWrappedAllocationIsRetired) {
     TEST_DESCRIPTION(
         "Test that a wrapped handle returned again without a FREE retires the old allocation and its reported-handle "
-        "mapping, and the new allocation takes the new memory type's property flags");
+        "mapping, and the new CREATE carries the new memory type's property flags");
 
     VkDevice device = DeviceWithMemoryTypes(0xE501, {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT});
     const uint64_t wrapped_handle = 0xE801;
@@ -1503,9 +1464,11 @@ TEST_F(DeviceMemoryReportTests, StaleWrappedAllocationIsRetired) {
     // No FREE arrives for the old allocation before the wrapped handle is returned again.
     AllocateWithinCall(device, {new_report}, wrapped_handle, 65536, 1);
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 4096, "unbound_memory"},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, wrapped_handle, wrapped_handle, 4096, "unbound_memory"},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 4096, 0, VK_OBJECT_TYPE_UNKNOWN,
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, wrapped_handle, wrapped_handle, 4096},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 65536, 0, VK_OBJECT_TYPE_UNKNOWN,
+         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT},
     });
     EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAppHandleForReportedHandle(0xE701).has_value());
     EXPECT_EQ(DeviceMemoryReportTestPeer::FindAppHandleForReportedHandle(0xE702), std::optional<uint64_t>(wrapped_handle));
@@ -1517,12 +1480,11 @@ TEST_F(DeviceMemoryReportTests, StaleWrappedAllocationIsRetired) {
     auto allocation = DeviceMemoryReportTestPeer::FindAllocation(wrapped_handle);
     ASSERT_TRUE(allocation.has_value());
     EXPECT_EQ(allocation->total_size, 65536u);
-    EXPECT_EQ(allocation->mem_flags, static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
 
     new_report.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&new_report, nullptr);
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, wrapped_handle, wrapped_handle, 65536},
     });
 }
 
@@ -1546,9 +1508,9 @@ TEST_F(DeviceMemoryReportTests, ReusedReportedHandleForgetsStaleMapping) {
     reused.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&reused, nullptr);
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 4096, "unbound_memory"},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, driver_handle, driver_handle, 8192, "unbound_memory"},
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, driver_handle, driver_handle, 8192, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 4096},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, driver_handle, driver_handle, 8192},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, driver_handle, driver_handle, 8192},
     });
     EXPECT_TRUE(DeviceMemoryReportTestPeer::FindAllocation(wrapped_handle).has_value());
 }
@@ -1569,17 +1531,130 @@ TEST_F(DeviceMemoryReportTests, FreeWithinAllocateMemoryDropsHeldReport) {
     AllocateWithinCall(device, {temporary, temporary_free, returned}, wrapped_handle, 65536, 0);
 
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, wrapped_handle, wrapped_handle, 65536, 0, VK_OBJECT_TYPE_UNKNOWN,
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT},
     });
-    auto allocation = DeviceMemoryReportTestPeer::FindAllocation(wrapped_handle);
-    ASSERT_TRUE(allocation.has_value());
-    EXPECT_EQ(allocation->mem_flags, static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
     EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAllocation(0xF701).has_value());
     EXPECT_FALSE(DeviceMemoryReportTestPeer::FindAllocation(0xF702).has_value());
 
     returned.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     DeviceMemoryReport::MemoryReportCallback(&returned, nullptr);
     ExpectEvents(TakeEvents(), {
-        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, wrapped_handle, wrapped_handle, 65536, "unbound_memory"},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, wrapped_handle, wrapped_handle, 65536},
     });
+}
+
+TEST_F(DeviceMemoryReportTests, ReportFromAnotherThreadGetsPropertyFlags) {
+    TEST_DESCRIPTION(
+        "Test that an allocation reported on another thread before vkAllocateMemory returns is re-published with its "
+        "memory property flags, and one reported after it returns carries them");
+
+    VkDevice device = DeviceWithMemoryTypes(0xF511, {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT});
+    const uint64_t early_handle = 0xF711;
+    const uint64_t late_handle = 0xF712;
+    const VkDeviceMemoryReportCallbackDataEXT early =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, 0xF611, 4096, early_handle);
+    const VkDeviceMemoryReportCallbackDataEXT late =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, 0xF612, 8192, late_handle);
+    {
+        DeviceMemoryReport::ScopedAllocateMemoryCall allocate_call;
+        std::thread driver_thread([&early] { DeviceMemoryReport::MemoryReportCallback(&early, nullptr); });
+        driver_thread.join();
+        DeviceMemoryReport::Get().OnAllocateMemory(device, reinterpret_cast<VkDeviceMemory>(early_handle), 4096, 0);
+    }
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, early_handle, early_handle, 4096},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_DESTROY, early_handle, early_handle, 4096},
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, early_handle, early_handle, 4096, 0, VK_OBJECT_TYPE_UNKNOWN,
+         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT},
+    });
+
+    // A second OnAllocateMemory with the same flags publishes nothing more.
+    DeviceMemoryReport::Get().OnAllocateMemory(device, reinterpret_cast<VkDeviceMemory>(early_handle), 4096, 0);
+    EXPECT_TRUE(TakeEvents().empty());
+
+    {
+        DeviceMemoryReport::ScopedAllocateMemoryCall allocate_call;
+        DeviceMemoryReport::Get().OnAllocateMemory(device, reinterpret_cast<VkDeviceMemory>(late_handle), 8192, 0);
+    }
+    std::thread driver_thread([&late] { DeviceMemoryReport::MemoryReportCallback(&late, nullptr); });
+    driver_thread.join();
+    ExpectEvents(TakeEvents(), {
+        {Event::SOURCE_DEVICE_MEMORY, Event::OP_CREATE, late_handle, late_handle, 8192, 0, VK_OBJECT_TYPE_UNKNOWN,
+         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT},
+    });
+}
+
+TEST_F(DeviceMemoryReportTests, VulkanMemoryTrackerDataSourceOmitsAbsentFields) {
+    TEST_DESCRIPTION("Test that offset, memory_property_flags, and usage_flags are only written where they apply");
+
+    VulkanMemoryTrackerSession session(/*track_device_memory_usage=*/true, /*track_driver_memory_usage=*/true);
+    // An application allocation without memory property flags, holding a buffer at offset 0.
+    AllocateAppMemory(0xB401, 4096);
+    DeviceMemoryReport::Get().SetAllocationMemoryProperties(0xB401, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    DeviceMemoryReport::Get().OnCreateBuffer(0xB501, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 1024);
+    DeviceMemoryReport::Get().OnBindBufferMemory(0xB501, 0xB401, 0);
+    // A driver allocation owned by the buffer.
+    VkDeviceMemoryReportCallbackDataEXT driver_report = {};
+    driver_report.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_REPORT_CALLBACK_DATA_EXT;
+    driver_report.type = VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT;
+    driver_report.memoryObjectId = 0xB601;
+    driver_report.size = 512;
+    driver_report.objectType = VK_OBJECT_TYPE_BUFFER;
+    driver_report.objectHandle = 0xB501;
+    DeviceMemoryReport::MemoryReportCallback(&driver_report, nullptr);
+    // Freeing the application allocation unbinds the buffer.
+    VkDeviceMemoryReportCallbackDataEXT app_free =
+        MemoryReportData(VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT, 0xB402, 4096, 0xB401);
+    DeviceMemoryReport::MemoryReportCallback(&app_free, nullptr);
+    // memory_property_flags is only written on SOURCE_DEVICE_MEMORY OP_CREATE, whatever the event carries.
+    VulkanMemoryEventData destroy_with_flags = {
+        .source = Event::SOURCE_DEVICE_MEMORY,
+        .operation = Event::OP_DESTROY,
+        .device_memory = 0xB701,
+        .object_handle = 0xB701,
+        .memory_size = 1024,
+        .memory_property_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+    };
+    VulkanMemoryEventData bind_with_flags = {
+        .source = Event::SOURCE_BUFFER,
+        .operation = Event::OP_BIND,
+        .device_memory = 0xB701,
+        .object_handle = 0xB502,
+        .memory_size = 1024,
+        .memory_property_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+    };
+    EmitVulkanMemoryEvent(destroy_with_flags);
+    EmitVulkanMemoryEvent(bind_with_flags);
+    const std::vector<DecodedEvent> events = session.Stop();
+
+    ASSERT_EQ(events.size(), 7u);
+    // OP_CREATE without memory property flags.
+    EXPECT_EQ(events[0].operation, Event::OP_CREATE);
+    EXPECT_FALSE(events[0].has_memory_property_flags);
+    EXPECT_FALSE(events[0].has_usage_flags);
+    // OP_BIND at offset 0.
+    EXPECT_EQ(events[1].operation, Event::OP_BIND);
+    EXPECT_FALSE(events[1].has_offset);
+    EXPECT_FALSE(events[1].has_memory_property_flags);
+    EXPECT_TRUE(events[1].has_usage_flags);
+    // SOURCE_DRIVER with its owning buffer's usage_flags.
+    EXPECT_EQ(events[2].source, Event::SOURCE_DRIVER);
+    EXPECT_TRUE(events[2].has_usage_flags);
+    EXPECT_EQ(events[2].usage_flags, static_cast<uint64_t>(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT));
+    EXPECT_FALSE(events[2].has_memory_property_flags);
+    EXPECT_FALSE(events[2].has_offset);
+    // OP_DESTROY_BOUND at offset 0, then OP_DESTROY of an allocation that has property flags.
+    EXPECT_EQ(events[3].operation, Event::OP_DESTROY_BOUND);
+    EXPECT_FALSE(events[3].has_offset);
+    EXPECT_FALSE(events[3].has_memory_property_flags);
+    EXPECT_EQ(events[4].operation, Event::OP_DESTROY);
+    EXPECT_FALSE(events[4].has_memory_property_flags);
+    EXPECT_FALSE(events[4].has_usage_flags);
+    // Events given memory_property_flags that do not apply.
+    EXPECT_EQ(events[5].operation, Event::OP_DESTROY);
+    EXPECT_FALSE(events[5].has_memory_property_flags);
+    EXPECT_EQ(events[6].operation, Event::OP_BIND);
+    EXPECT_FALSE(events[6].has_memory_property_flags);
+    EXPECT_FALSE(events[6].has_usage_flags);
 }

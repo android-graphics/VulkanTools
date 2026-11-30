@@ -17,7 +17,7 @@
 #include "debug_marker_perfetto.h"
 #include "debug_marker_handwritten_functions_vk_ext_debug_marker.h"
 #include "debug_marker_handwritten_functions_vk_ext_debug_utils.h"
-#include "perfetto/perfetto.h"
+#include "perfetto/perfetto_sdk.h"
 #include <cstring>
 
 namespace {

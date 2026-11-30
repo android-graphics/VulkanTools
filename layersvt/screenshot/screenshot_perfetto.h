@@ -1,7 +1,7 @@
 #ifndef LAYERSVT_SCREENSHOT_PERFETTO_H
 #define LAYERSVT_SCREENSHOT_PERFETTO_H
 
-#include "perfetto/perfetto.h"
+#include "perfetto/perfetto_sdk.h"
 
 class ScreenshotDataSource : public perfetto::DataSource<ScreenshotDataSource> {
    public:

@@ -26,22 +26,6 @@
 #include <vector>
 
 /**
- * @brief Categorizes buffer usage flags and memory property flags into a cluster category name.
- * @param usage The Vulkan buffer usage flags.
- * @param memFlags The physical memory property flags.
- * @return The name of the cluster category for buffer memory tracking.
- */
-const char* GetBufferCluster(VkBufferUsageFlags usage, VkMemoryPropertyFlags memFlags = 0);
-
-/**
- * @brief Categorizes image usage flags and memory property flags into a cluster category name.
- * @param usage The Vulkan image usage flags.
- * @param memFlags The physical memory property flags.
- * @return The name of the cluster category for image memory tracking.
- */
-const char* GetImageCluster(VkImageUsageFlags usage, VkMemoryPropertyFlags memFlags = 0);
-
-/**
  * The DeviceMemoryReport class is responsible for tracking Vulkan device memory
  * allocations and object associations, and reporting them to Perfetto traces.
  *
@@ -59,25 +43,22 @@ const char* GetImageCluster(VkImageUsageFlags usage, VkMemoryPropertyFlags memFl
  * What is emitted:
  * One VulkanMemoryEvent TracePacket per memory event on the "vulkan.memory_tracker" data source
  * (see VulkanMemoryEventData in device_memory_report_perfetto.h for the encoding):
- * - SOURCE_DEVICE_MEMORY: an application VkDeviceMemory. OP_CREATE on allocate or import,
- *   OP_DESTROY on free or unimport. Cluster "unbound_memory".
+ * - SOURCE_DEVICE_MEMORY: an application VkDeviceMemory. OP_CREATE on allocate or import (carrying
+ *   memory_property_flags), OP_DESTROY on free or unimport.
  * - SOURCE_BUFFER / SOURCE_IMAGE: a buffer or image bound into a VkDeviceMemory (device_memory).
- *   OP_BIND when bound, OP_DESTROY_BOUND when the binding goes away (the resource is unbound,
- *   re-bound, destroyed, its memory is freed, or the binding is clamped and re-bound). Cluster is
- *   the resource's usage cluster (GetBufferCluster / GetImageCluster).
+ *   OP_BIND when bound, OP_DESTROY_BOUND when the binding goes away (carrying usage_flags and
+ *   native offset).
  * - SOURCE_DRIVER: a driver-internal allocation reported by VK_EXT_device_memory_report
- *   (device_memory is its memoryObjectId). OP_CREATE / OP_DESTROY. Cluster is the usage cluster of
- *   the VkBuffer / VkImage it belongs to, or "driver". When a buffer or image is created after its
- *   driver allocations were reported, they are re-attributed with OP_DESTROY (old cluster) then
- *   OP_CREATE (new cluster).
+ *   (device_memory is its memoryObjectId). OP_CREATE / OP_DESTROY, carrying usage_flags once the
+ *   owning VkBuffer / VkImage is known. When a buffer or image is created after its driver
+ *   allocations were reported, they are re-attributed with OP_DESTROY (old flags) then OP_CREATE
+ *   (new usage_flags).
  * When a session starts, OP_CREATE is replayed for every live allocation, each followed by OP_BIND
  * for its live bindings, all with the same timestamp.
  *
- * The layer emits no counters and no object names. Consumers derive per-cluster usage from the
- * events: application usage per cluster is the sum of the live bindings' sizes, unbound application
- * memory is each live VkDeviceMemory's size minus the size of the union of its live bindings'
- * ranges, and driver usage per cluster is the sum of the live driver allocations' sizes. Object
- * names come from VK_LAYER_GOOGLE_DebugMarker.
+ * The layer emits raw usage and memory-property flags and delegates cluster classification and
+ * per-cluster counters to Trace Processor (`vulkan_memory_tracker`). Object names come from
+ * VK_LAYER_GOOGLE_DebugMarker.
  *
  * This class is a singleton and provides thread-safe access to its state.
  */
@@ -148,9 +129,10 @@ class DeviceMemoryReport {
      *
      * When a VK_EXT_device_memory_report callback is active for @p device, consumes the ALLOCATE/IMPORT
      * callback held back by the current ScopedAllocateMemoryCall (if any) and records it under
-     * @p memory; otherwise, tracks the allocation directly. Either way, records its memory property flags.
+     * @p memory with its memory property flags; if the callback already arrived on another thread,
+     * re-publishes its CREATE with the flags. Otherwise, tracks the allocation directly.
      * @param device The Vulkan device handle.
-     * @param memory The VkDeviceMemory handle being allocated.
+     * @param memory The VkDeviceMemory handle returned to the application.
      * @param size The size of the allocation in bytes.
      * @param memory_type_index The memory type index from VkMemoryAllocateInfo.
      * @param property_flags Optional explicit memory property flags (for testing or overrides).
@@ -299,7 +281,8 @@ class DeviceMemoryReport {
         VkMemoryPropertyFlags mem_flags = 0;
         std::vector<SubAllocation> sub_allocations;
         uint64_t object_handle = 0;
-        const char* cluster_name = "unbound_memory";
+        /** The owning resource's usage flags (driver allocations only), once known. */
+        std::optional<uint64_t> usage_flags;
         /**
          * The driver-reported VkDeviceMemory handle of an application allocation keyed by a different
          * handle (see app_memory_handles_by_reported_handle_).
@@ -341,11 +324,8 @@ class DeviceMemoryReport {
         VkDeviceSize size = 0;
         uint64_t bound_memory = 0; /**< VkDeviceMemory handle the resource is bound to, or 0 if unbound. */
 
-        const char* GetCluster(VkMemoryPropertyFlags mem_flags) const {
-            if (is_image) {
-                return GetImageCluster(image_usage, mem_flags);
-            }
-            return GetBufferCluster(buffer_usage, mem_flags);
+        uint64_t UsageFlags() const {
+            return is_image ? static_cast<uint64_t>(image_usage) : static_cast<uint64_t>(buffer_usage);
         }
     };
 
@@ -374,14 +354,15 @@ class DeviceMemoryReport {
      * this layer (from vkAllocateMemory), which then keys the allocation instead of the reported
      * objectHandle, and is remembered for the reported handle so its FREE/UNIMPORT finds it. 0 to
      * use the reported handle.
+     * @param app_mem_flags Optional VkMemoryPropertyFlags from vkAllocateMemory when called from OnAllocateMemory.
      */
-    void ProcessMemoryReportEventLocked(const VkDeviceMemoryReportCallbackDataEXT& data, uint64_t app_handle);
+    void ProcessMemoryReportEventLocked(const VkDeviceMemoryReportCallbackDataEXT& data, uint64_t app_handle,
+                                        std::optional<VkMemoryPropertyFlags> app_mem_flags = std::nullopt);
 
     /**
-     * @brief Sets the cluster of a driver allocation: the usage cluster of the VkBuffer / VkImage it
-     * belongs to when that resource is known, otherwise "driver".
+     * @brief Sets usage_flags on a driver allocation from its owning VkBuffer / VkImage when known.
      */
-    void ResolveDriverCluster(MemoryAllocation& allocation);
+    void ResolveDriverUsage(MemoryAllocation& allocation);
 
     /**
      * @brief Removes a sub-allocation of a resource from a physical memory slab if bound.
@@ -399,9 +380,9 @@ class DeviceMemoryReport {
      *
      * Driver-internal allocations for a VkImage/VkBuffer are reported during the create call,
      * before the layer's post-call hook has recorded the resource's usage. Once the usage is
-     * known, each matching allocation is moved to its resource cluster. When the cluster changes,
-     * a DESTROY event for the old cluster followed by a CREATE event for the new cluster is
-     * emitted so trace consumers can keep per-cluster accounting consistent.
+     * known, each matching allocation takes its resource's usage_flags. When they change, a
+     * DESTROY event with the old usage_flags followed by a CREATE event with the new ones is
+     * emitted so trace consumers can keep per-usage accounting consistent.
      * Called while state_mutex_ is held.
      */
     void ReattributeDriverAllocations(uint64_t object_handle, VkObjectType object_type);
