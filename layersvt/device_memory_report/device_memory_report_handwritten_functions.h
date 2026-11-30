@@ -32,22 +32,20 @@
 // - vkCreateInstance: Initializes Perfetto tracing and the instance dispatch table.
 // - vkEnumeratePhysicalDevices / vkEnumeratePhysicalDeviceGroups: Tracks the mapping
 //   between physical devices and instances to support dispatch table lookups.
-// - vkCreateDevice / vkDestroyDevice: Initializes/destroys device dispatch tables, strips
-//   layer-advertised device extensions (VK_EXT_device_memory_report, VK_EXT_debug_marker) when
-//   unsupported by the underlying driver, and injects VK_EXT_device_memory_report callback
-//   registration into device creation.
+// - vkCreateDevice / vkDestroyDevice: Initializes/destroys device dispatch tables, strips the
+//   layer-advertised VK_EXT_device_memory_report extension when unsupported by the underlying
+//   driver, and injects VK_EXT_device_memory_report callback registration into device creation.
 //
-// Memory tracking, resource tracking & debug naming intercepts:
+// Memory tracking & resource tracking intercepts:
 // - vkAllocateMemory / vkFreeMemory: Tracks direct allocations/frees as fallbacks.
 // - vkBindBufferMemory* / vkBindImageMemory*: Associates buffer/image handles with memory allocations.
 // - vkCreateBuffer / vkDestroyBuffer: Tracks buffer creation, usage flags, and requested sizes.
 // - vkCreateImage / vkDestroyImage: Tracks image creation and usage flags.
 // - vkGetBufferMemoryRequirements* / vkGetImageMemoryRequirements*: Tracks resource memory requirements.
-// - vkSetDebugUtilsObjectNameEXT / vkDebugMarkerSetObjectNameEXT (and companion passthroughs):
-//   Records debug object names for buffers, images, and device memory so the layer can operate
-//   standalone without VK_LAYER_GOOGLE_DebugMarker.
 // - vkEnumerate*ExtensionProperties / vkEnumerate*LayerProperties: Advertises the layer and
-//   support for VK_EXT_device_memory_report, VK_EXT_debug_utils, and VK_EXT_debug_marker.
+//   support for VK_EXT_device_memory_report.
+//
+// Debug object names are not handled here: VK_LAYER_GOOGLE_DebugMarker publishes them.
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
 
@@ -159,9 +157,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
     // Call the function and create the dispatch table
     chain_info->u.pLayerInfo = chain_info->u.pLayerInfo->pNext;
 
-    // Check if the underlying driver supports VK_EXT_device_memory_report or VK_EXT_debug_marker.
+    // Check if the underlying driver supports VK_EXT_device_memory_report.
     bool supports_memory_report = false;
-    bool supports_debug_marker = false;
     if (instance_dispatch_table(physicalDevice)->EnumerateDeviceExtensionProperties) {
         uint32_t extension_count = 0;
         VkResult enumerate_result = instance_dispatch_table(physicalDevice)->EnumerateDeviceExtensionProperties(
@@ -177,10 +174,6 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
                 for (const auto& extension : extensions) {
                     if (strcmp(extension.extensionName, VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME) == 0) {
                         supports_memory_report = true;
-                    } else if (strcmp(extension.extensionName, VK_EXT_DEBUG_MARKER_EXTENSION_NAME) == 0) {
-                        supports_debug_marker = true;
-                    }
-                    if (supports_memory_report && supports_debug_marker) {
                         break;
                     }
                 }
@@ -188,15 +181,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
         }
     }
 
-    // Strip layer-advertised device extensions if the underlying driver does not natively support
-    // them, and inject VK_EXT_device_memory_report callback registration when supported.
+    // Strip the layer-advertised VK_EXT_device_memory_report if the underlying driver does not
+    // natively support it, and inject its callback registration when supported.
     VkDeviceCreateInfo modified_create_info = *pCreateInfo;
     std::vector<const char*> enabled_extensions;
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
-        if (!supports_debug_marker && strcmp(name, VK_EXT_DEBUG_MARKER_EXTENSION_NAME) == 0) {
-            continue;
-        }
         if (!supports_memory_report && strcmp(name, VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME) == 0) {
             continue;
         }
@@ -312,11 +302,8 @@ EXPORT_FUNCTION VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionPrope
 
     assert(pPropertyCount != nullptr);
 
-    static const VkExtensionProperties instanceExtensions[] = {
-        {VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_EXT_DEBUG_UTILS_SPEC_VERSION},
-    };
-
-    return util_GetExtensionProperties(ARRAY_SIZE(instanceExtensions), instanceExtensions, pPropertyCount, pProperties);
+    // The layer provides no instance extensions.
+    return util_GetExtensionProperties(0, nullptr, pPropertyCount, pProperties);
 }
 
 EXPORT_FUNCTION VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_t* pPropertyCount,
@@ -352,7 +339,6 @@ EXPORT_FUNCTION VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionPropert
 
     static const VkExtensionProperties layer_device_extensions[] = {
         {VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME, VK_EXT_DEVICE_MEMORY_REPORT_SPEC_VERSION},
-        {VK_EXT_DEBUG_MARKER_EXTENSION_NAME, VK_EXT_DEBUG_MARKER_SPEC_VERSION},
     };
 
     if (pLayerName != nullptr && strcmp(pLayerName, LAYER_NAME) == 0) {
@@ -631,126 +617,6 @@ VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2KHR(VkDevice device, co
     if (device_dispatch_table(device)->GetBufferMemoryRequirements2KHR) {
         device_dispatch_table(device)->GetBufferMemoryRequirements2KHR(device, pInfo, pMemoryRequirements);
         RecordBufferRequirements2(pInfo, pMemoryRequirements);
-    }
-}
-
-// Object naming from VK_EXT_debug_utils.
-VKAPI_ATTR VkResult VKAPI_CALL vkSetDebugUtilsObjectNameEXT(VkDevice device, const VkDebugUtilsObjectNameInfoEXT* pNameInfo) {
-    assert(pNameInfo != nullptr);
-    auto* table = device_dispatch_table(device);
-    // Naming is informational, so a driver that does not implement it is not an error.
-    VkResult result = (table->SetDebugUtilsObjectNameEXT != nullptr)
-                          ? table->SetDebugUtilsObjectNameEXT(device, pNameInfo)
-                          : VK_SUCCESS;
-    if (result == VK_SUCCESS) {
-        DeviceMemoryReport::Get().SetDebugObjectName(pNameInfo->objectType, pNameInfo->objectHandle,
-                                                     pNameInfo->pObjectName);
-    }
-    return result;
-}
-
-// Object naming from VK_EXT_debug_marker, the predecessor of VK_EXT_debug_utils.
-VKAPI_ATTR VkResult VKAPI_CALL vkDebugMarkerSetObjectNameEXT(VkDevice device, const VkDebugMarkerObjectNameInfoEXT* pNameInfo) {
-    assert(pNameInfo != nullptr);
-    auto* table = device_dispatch_table(device);
-    VkResult result = (table->DebugMarkerSetObjectNameEXT != nullptr)
-                          ? table->DebugMarkerSetObjectNameEXT(device, pNameInfo)
-                          : VK_SUCCESS;
-    if (result == VK_SUCCESS) {
-        DeviceMemoryReport::Get().SetDebugObjectName(pNameInfo->objectType, pNameInfo->object,
-                                                     pNameInfo->pObjectName);
-    }
-    return result;
-}
-
-// Companion passthroughs for VK_EXT_debug_utils and VK_EXT_debug_marker so the layer can
-// advertise and support both extensions standalone without VK_LAYER_GOOGLE_DebugMarker.
-VKAPI_ATTR VkResult VKAPI_CALL vkSetDebugUtilsObjectTagEXT(VkDevice device, const VkDebugUtilsObjectTagInfoEXT* pTagInfo) {
-    auto* table = device_dispatch_table(device);
-    return (table->SetDebugUtilsObjectTagEXT != nullptr) ? table->SetDebugUtilsObjectTagEXT(device, pTagInfo) : VK_SUCCESS;
-}
-
-VKAPI_ATTR void VKAPI_CALL vkCmdBeginDebugUtilsLabelEXT(VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT* pLabelInfo) {
-    if (device_dispatch_table(commandBuffer)->CmdBeginDebugUtilsLabelEXT) {
-        device_dispatch_table(commandBuffer)->CmdBeginDebugUtilsLabelEXT(commandBuffer, pLabelInfo);
-    }
-}
-
-VKAPI_ATTR void VKAPI_CALL vkCmdEndDebugUtilsLabelEXT(VkCommandBuffer commandBuffer) {
-    if (device_dispatch_table(commandBuffer)->CmdEndDebugUtilsLabelEXT) {
-        device_dispatch_table(commandBuffer)->CmdEndDebugUtilsLabelEXT(commandBuffer);
-    }
-}
-
-VKAPI_ATTR void VKAPI_CALL vkCmdInsertDebugUtilsLabelEXT(VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT* pLabelInfo) {
-    if (device_dispatch_table(commandBuffer)->CmdInsertDebugUtilsLabelEXT) {
-        device_dispatch_table(commandBuffer)->CmdInsertDebugUtilsLabelEXT(commandBuffer, pLabelInfo);
-    }
-}
-
-VKAPI_ATTR void VKAPI_CALL vkQueueBeginDebugUtilsLabelEXT(VkQueue queue, const VkDebugUtilsLabelEXT* pLabelInfo) {
-    if (device_dispatch_table(queue)->QueueBeginDebugUtilsLabelEXT) {
-        device_dispatch_table(queue)->QueueBeginDebugUtilsLabelEXT(queue, pLabelInfo);
-    }
-}
-
-VKAPI_ATTR void VKAPI_CALL vkQueueEndDebugUtilsLabelEXT(VkQueue queue) {
-    if (device_dispatch_table(queue)->QueueEndDebugUtilsLabelEXT) {
-        device_dispatch_table(queue)->QueueEndDebugUtilsLabelEXT(queue);
-    }
-}
-
-VKAPI_ATTR void VKAPI_CALL vkQueueInsertDebugUtilsLabelEXT(VkQueue queue, const VkDebugUtilsLabelEXT* pLabelInfo) {
-    if (device_dispatch_table(queue)->QueueInsertDebugUtilsLabelEXT) {
-        device_dispatch_table(queue)->QueueInsertDebugUtilsLabelEXT(queue, pLabelInfo);
-    }
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL vkCreateDebugUtilsMessengerEXT(VkInstance instance, const VkDebugUtilsMessengerCreateInfoEXT* pCreateInfo,
-                                                              const VkAllocationCallbacks* pAllocator, VkDebugUtilsMessengerEXT* pMessenger) {
-    assert(pMessenger != nullptr);
-    if (instance_dispatch_table(instance)->CreateDebugUtilsMessengerEXT != nullptr) {
-        return instance_dispatch_table(instance)->CreateDebugUtilsMessengerEXT(instance, pCreateInfo, pAllocator, pMessenger);
-    }
-    *pMessenger = VK_NULL_HANDLE;
-    return VK_SUCCESS;
-}
-
-VKAPI_ATTR void VKAPI_CALL vkDestroyDebugUtilsMessengerEXT(VkInstance instance, VkDebugUtilsMessengerEXT messenger,
-                                                           const VkAllocationCallbacks* pAllocator) {
-    if (instance_dispatch_table(instance)->DestroyDebugUtilsMessengerEXT) {
-        instance_dispatch_table(instance)->DestroyDebugUtilsMessengerEXT(instance, messenger, pAllocator);
-    }
-}
-
-VKAPI_ATTR void VKAPI_CALL vkSubmitDebugUtilsMessageEXT(VkInstance instance, VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
-                                                        VkDebugUtilsMessageTypeFlagsEXT messageTypes,
-                                                        const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData) {
-    if (instance_dispatch_table(instance)->SubmitDebugUtilsMessageEXT) {
-        instance_dispatch_table(instance)->SubmitDebugUtilsMessageEXT(instance, messageSeverity, messageTypes, pCallbackData);
-    }
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL vkDebugMarkerSetObjectTagEXT(VkDevice device, const VkDebugMarkerObjectTagInfoEXT* pTagInfo) {
-    auto* table = device_dispatch_table(device);
-    return (table->DebugMarkerSetObjectTagEXT != nullptr) ? table->DebugMarkerSetObjectTagEXT(device, pTagInfo) : VK_SUCCESS;
-}
-
-VKAPI_ATTR void VKAPI_CALL vkCmdDebugMarkerBeginEXT(VkCommandBuffer commandBuffer, const VkDebugMarkerMarkerInfoEXT* pMarkerInfo) {
-    if (device_dispatch_table(commandBuffer)->CmdDebugMarkerBeginEXT) {
-        device_dispatch_table(commandBuffer)->CmdDebugMarkerBeginEXT(commandBuffer, pMarkerInfo);
-    }
-}
-
-VKAPI_ATTR void VKAPI_CALL vkCmdDebugMarkerEndEXT(VkCommandBuffer commandBuffer) {
-    if (device_dispatch_table(commandBuffer)->CmdDebugMarkerEndEXT) {
-        device_dispatch_table(commandBuffer)->CmdDebugMarkerEndEXT(commandBuffer);
-    }
-}
-
-VKAPI_ATTR void VKAPI_CALL vkCmdDebugMarkerInsertEXT(VkCommandBuffer commandBuffer, const VkDebugMarkerMarkerInfoEXT* pMarkerInfo) {
-    if (device_dispatch_table(commandBuffer)->CmdDebugMarkerInsertEXT) {
-        device_dispatch_table(commandBuffer)->CmdDebugMarkerInsertEXT(commandBuffer, pMarkerInfo);
     }
 }
 
