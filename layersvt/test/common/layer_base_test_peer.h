@@ -25,12 +25,22 @@ namespace layersvt {
 class LayerBaseTestPeer {
    public:
     static PFN_vkVoidFunction GetKnownInstanceCommand(const char* command_name) {
-        assert(LayerBase::Get() != nullptr);
-        return LayerBase::Get()->GetKnownInstanceCommand(VK_NULL_HANDLE, command_name);
+        LayerBase* layer = LayerBase::Get();
+        assert(layer != nullptr);
+        assert(command_name != nullptr);
+        if (PFN_vkVoidFunction command = layer->GetUngatedInstanceCommand(VK_NULL_HANDLE, command_name)) {
+            return command;
+        }
+        return layer->GetLayerInstanceCommand(VK_NULL_HANDLE, command_name);
     }
     static PFN_vkVoidFunction GetKnownDeviceCommand(const char* command_name) {
-        assert(LayerBase::Get() != nullptr);
-        return LayerBase::Get()->GetKnownDeviceCommand(VK_NULL_HANDLE, command_name);
+        LayerBase* layer = LayerBase::Get();
+        assert(layer != nullptr);
+        assert(command_name != nullptr);
+        if (PFN_vkVoidFunction command = layer->GetUngatedDeviceCommand(VK_NULL_HANDLE, command_name)) {
+            return command;
+        }
+        return layer->GetLayerDeviceCommand(VK_NULL_HANDLE, command_name);
     }
 
     static VkResult CreateDevice(VkPhysicalDevice physical_device, const VkDeviceCreateInfo* create_info,

@@ -461,17 +461,15 @@ void LayerBase::PreCreateDevice(VkPhysicalDevice, VkDeviceCreateInfo*, const VkA
 void LayerBase::PostCreateDevice(VkDevice, VkPhysicalDevice, const VkDeviceCreateInfo*, const VkAllocationCallbacks*) {}
 void LayerBase::PreDestroyDevice(VkDevice, const VkAllocationCallbacks*) {}
 
+PFN_vkVoidFunction LayerBase::GetProvidedInstanceCommand(VkInstance, const char*) { return nullptr; }
+
+PFN_vkVoidFunction LayerBase::GetProvidedDeviceCommand(VkDevice, const char*) { return nullptr; }
+
 PFN_vkVoidFunction LayerBase::GetLayerInstanceCommand(VkInstance, const char*) { return nullptr; }
 
 PFN_vkVoidFunction LayerBase::GetLayerDeviceCommand(VkDevice, const char*) { return nullptr; }
 
-PFN_vkVoidFunction LayerBase::GetKnownInstanceCommand(VkInstance instance, const char* command_name) {
-    assert(command_name != nullptr);
-    PFN_vkVoidFunction custom_command = GetLayerInstanceCommand(instance, command_name);
-    if (custom_command != nullptr) {
-        return custom_command;
-    }
-
+PFN_vkVoidFunction LayerBase::GetBuiltInInstanceCommand(const char* command_name) const {
     if (std::strcmp(command_name, "vkGetInstanceProcAddr") == 0) {
         return reinterpret_cast<PFN_vkVoidFunction>(&LayerBase::DispatchGetInstanceProcAddr);
     }
@@ -505,13 +503,7 @@ PFN_vkVoidFunction LayerBase::GetKnownInstanceCommand(VkInstance instance, const
     return nullptr;
 }
 
-PFN_vkVoidFunction LayerBase::GetKnownDeviceCommand(VkDevice device, const char* command_name) {
-    assert(command_name != nullptr);
-    PFN_vkVoidFunction custom_command = GetLayerDeviceCommand(device, command_name);
-    if (custom_command != nullptr) {
-        return custom_command;
-    }
-
+PFN_vkVoidFunction LayerBase::GetBuiltInDeviceCommand(const char* command_name) {
     if (std::strcmp(command_name, "vkGetDeviceProcAddr") == 0) {
         return reinterpret_cast<PFN_vkVoidFunction>(&LayerBase::DispatchGetDeviceProcAddr);
     }
@@ -519,6 +511,30 @@ PFN_vkVoidFunction LayerBase::GetKnownDeviceCommand(VkDevice device, const char*
         return reinterpret_cast<PFN_vkVoidFunction>(&LayerBase::DispatchDestroyDevice);
     }
     return nullptr;
+}
+
+PFN_vkVoidFunction LayerBase::GetUngatedInstanceCommand(VkInstance instance, const char* command_name) {
+    assert(command_name != nullptr);
+    if (PFN_vkVoidFunction builtin = GetBuiltInInstanceCommand(command_name)) {
+        return builtin;
+    }
+    return GetProvidedInstanceCommand(instance, command_name);
+}
+
+PFN_vkVoidFunction LayerBase::GetUngatedDeviceCommand(VkDevice device, const char* command_name) {
+    assert(command_name != nullptr);
+    if (PFN_vkVoidFunction builtin = GetBuiltInDeviceCommand(command_name)) {
+        return builtin;
+    }
+    return GetProvidedDeviceCommand(device, command_name);
+}
+
+PFN_vkVoidFunction LayerBase::GetGlobalInstanceCommand(const char* command_name) {
+    assert(command_name != nullptr);
+    if (PFN_vkVoidFunction command = GetUngatedInstanceCommand(VK_NULL_HANDLE, command_name)) {
+        return command;
+    }
+    return GetLayerInstanceCommand(VK_NULL_HANDLE, command_name);
 }
 
 PFN_vkVoidFunction LayerBase::GetInstanceProcAddr(VkInstance instance, const char* command_name) {
@@ -530,20 +546,28 @@ PFN_vkVoidFunction LayerBase::GetInstanceProcAddr(VkInstance instance, const cha
         if (!IsGlobalCommand(command_name)) {
             return nullptr;
         }
-        return GetKnownInstanceCommand(VK_NULL_HANDLE, command_name);
+        return GetGlobalInstanceCommand(command_name);
     }
 
-    PFN_vkVoidFunction command = GetKnownInstanceCommand(instance, command_name);
-    if (command != nullptr) {
+    if (PFN_vkVoidFunction command = GetUngatedInstanceCommand(instance, command_name)) {
+        return command;
+    }
+    if (PFN_vkVoidFunction command = GetUngatedDeviceCommand(VK_NULL_HANDLE, command_name)) {
         return command;
     }
 
-    command = GetKnownDeviceCommand(VK_NULL_HANDLE, command_name);
-    if (command != nullptr) {
+    PFN_vkVoidFunction downstream =
+        DispatchDownstreamOr<&VkuInstanceDispatchTable::GetInstanceProcAddr>(nullptr, instance, command_name);
+    if (downstream == nullptr) {
+        return nullptr;
+    }
+    if (PFN_vkVoidFunction command = GetLayerInstanceCommand(instance, command_name)) {
         return command;
     }
-
-    return DispatchDownstreamOr<&VkuInstanceDispatchTable::GetInstanceProcAddr>(nullptr, instance, command_name);
+    if (PFN_vkVoidFunction command = GetLayerDeviceCommand(VK_NULL_HANDLE, command_name)) {
+        return command;
+    }
+    return downstream;
 }
 
 PFN_vkVoidFunction LayerBase::GetDeviceProcAddr(VkDevice device, const char* command_name) {
@@ -551,12 +575,19 @@ PFN_vkVoidFunction LayerBase::GetDeviceProcAddr(VkDevice device, const char* com
         return nullptr;
     }
 
-    PFN_vkVoidFunction command = GetKnownDeviceCommand(device, command_name);
-    if (command != nullptr) {
+    if (PFN_vkVoidFunction command = GetUngatedDeviceCommand(device, command_name)) {
         return command;
     }
 
-    return DispatchDownstreamOr<&VkuDeviceDispatchTable::GetDeviceProcAddr>(nullptr, device, command_name);
+    PFN_vkVoidFunction downstream =
+        DispatchDownstreamOr<&VkuDeviceDispatchTable::GetDeviceProcAddr>(nullptr, device, command_name);
+    if (downstream == nullptr) {
+        return nullptr;
+    }
+    if (PFN_vkVoidFunction command = GetLayerDeviceCommand(device, command_name)) {
+        return command;
+    }
+    return downstream;
 }
 
 }  // namespace layersvt

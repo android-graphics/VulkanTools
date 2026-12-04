@@ -56,7 +56,6 @@ PFN_vkVoidFunction DestroyHookFunction() {
 struct DestroyHook {
     const char* command_name;
     PFN_vkVoidFunction function;
-    bool is_extension = false;
 };
 
 // Covers object types whose live handles are unique in practice. Samplers, sampler YCbCr conversions,
@@ -99,11 +98,10 @@ const DestroyHook kDestroyHooks[] = {
     {"vkDestroyDescriptorPool",
      DestroyHookFunction<&VkuDeviceDispatchTable::DestroyDescriptorPool, VK_OBJECT_TYPE_DESCRIPTOR_POOL, VkDescriptorPool>()},
     {"vkDestroySwapchainKHR",
-     DestroyHookFunction<&VkuDeviceDispatchTable::DestroySwapchainKHR, VK_OBJECT_TYPE_SWAPCHAIN_KHR, VkSwapchainKHR>(), true},
+     DestroyHookFunction<&VkuDeviceDispatchTable::DestroySwapchainKHR, VK_OBJECT_TYPE_SWAPCHAIN_KHR, VkSwapchainKHR>()},
     {"vkDestroyAccelerationStructureKHR",
      DestroyHookFunction<&VkuDeviceDispatchTable::DestroyAccelerationStructureKHR, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR,
-                         VkAccelerationStructureKHR>(),
-     true},
+                         VkAccelerationStructureKHR>()},
 };
 
 }  // namespace
@@ -244,7 +242,7 @@ void DebugMarker::SubmitEmulatedMessage(VkInstance instance, VkDebugUtilsMessage
     }
 }
 
-PFN_vkVoidFunction DebugMarker::GetLayerInstanceCommand(VkInstance instance, const char* name) {
+PFN_vkVoidFunction DebugMarker::GetProvidedInstanceCommand(VkInstance instance, const char* name) {
     (void)instance;
     if (strcmp(name, "vkCreateDebugUtilsMessengerEXT") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(vkCreateDebugUtilsMessengerEXT);
@@ -255,8 +253,8 @@ PFN_vkVoidFunction DebugMarker::GetLayerInstanceCommand(VkInstance instance, con
     return nullptr;
 }
 
-PFN_vkVoidFunction DebugMarker::GetLayerDeviceCommand(VkDevice device, const char* name) {
-
+PFN_vkVoidFunction DebugMarker::GetProvidedDeviceCommand(VkDevice device, const char* name) {
+    (void)device;
     // VK_EXT_debug_marker
     if (strcmp(name, "vkCmdDebugMarkerBeginEXT") == 0) return reinterpret_cast<PFN_vkVoidFunction>(vkCmdDebugMarkerBeginEXT);
     if (strcmp(name, "vkCmdDebugMarkerEndEXT") == 0) return reinterpret_cast<PFN_vkVoidFunction>(vkCmdDebugMarkerEndEXT);
@@ -282,15 +280,15 @@ PFN_vkVoidFunction DebugMarker::GetLayerDeviceCommand(VkDevice device, const cha
     if (strcmp(name, "vkQueueInsertDebugUtilsLabelEXT") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(vkQueueInsertDebugUtilsLabelEXT);
 
-    for (const DestroyHook& hook : kDestroyHooks) {
-        if (strcmp(name, hook.command_name) != 0) continue;
-        // Extension commands are only intercepted when the downstream device provides them.
-        if (hook.is_extension && device != VK_NULL_HANDLE &&
-            layersvt::DispatchDownstreamOr<&VkuDeviceDispatchTable::GetDeviceProcAddr>(nullptr, device, name) == nullptr) {
-            return nullptr;
-        }
-        return hook.function;
-    }
+    return nullptr;
+}
 
+PFN_vkVoidFunction DebugMarker::GetLayerDeviceCommand(VkDevice device, const char* name) {
+    (void)device;
+    for (const DestroyHook& hook : kDestroyHooks) {
+        if (strcmp(name, hook.command_name) == 0) {
+            return hook.function;
+        }
+    }
     return nullptr;
 }

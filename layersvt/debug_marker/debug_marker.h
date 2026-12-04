@@ -113,9 +113,8 @@ class DebugMarker : public layersvt::LayerBase {
     void PreDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) override;
 
     const layersvt::LayerManifest* GetLayerManifest() const override;
-    // VK_EXT_debug_marker and VK_EXT_debug_utils are implemented by this layer, so their commands
-    // are returned unconditionally; the hooks tolerate a downstream that lacks the extension.
-    PFN_vkVoidFunction GetLayerInstanceCommand(VkInstance instance, const char* name) override;
+    PFN_vkVoidFunction GetProvidedInstanceCommand(VkInstance instance, const char* name) override;
+    PFN_vkVoidFunction GetProvidedDeviceCommand(VkDevice device, const char* name) override;
     PFN_vkVoidFunction GetLayerDeviceCommand(VkDevice device, const char* name) override;
 
    private:

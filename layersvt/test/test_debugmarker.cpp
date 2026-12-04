@@ -315,11 +315,32 @@ TEST_F(DebugMarkerTests, ExtensionDestroyCommandRequiresDownstreamTest) {
     layersvt::LayerBaseTestPeer::GetDispatchTableManager(DebugMarker::Get())
         .InitDeviceTable(mock_device_without_swapchain, [](VkDevice, const char*) -> PFN_vkVoidFunction { return nullptr; });
 
+    void* mock_instance_with_swapchain_object = reinterpret_cast<void*>(0xB000);
+    VkInstance mock_instance_with_swapchain = reinterpret_cast<VkInstance>(&mock_instance_with_swapchain_object);
+    void* mock_instance_without_swapchain_object = reinterpret_cast<void*>(0xC000);
+    VkInstance mock_instance_without_swapchain = reinterpret_cast<VkInstance>(&mock_instance_without_swapchain_object);
+    layersvt::LayerBaseTestPeer::GetDispatchTableManager(DebugMarker::Get())
+        .InitInstanceTable(mock_instance_with_swapchain, [](VkInstance, const char* name) -> PFN_vkVoidFunction {
+            return strcmp(name, "vkDestroySwapchainKHR") == 0 ? downstream_destroy_swapchain : nullptr;
+        });
+    layersvt::LayerBaseTestPeer::GetDispatchTableManager(DebugMarker::Get())
+        .InitInstanceTable(mock_instance_without_swapchain, [](VkInstance, const char*) -> PFN_vkVoidFunction { return nullptr; });
+
     PFN_vkVoidFunction intercepted =
         layersvt::LayerBaseTestPeer::GetDeviceProcAddr(mock_device_with_swapchain, "vkDestroySwapchainKHR");
     EXPECT_NE(intercepted, nullptr);
     EXPECT_NE(intercepted, downstream_destroy_swapchain);
     EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(mock_device_without_swapchain, "vkDestroySwapchainKHR"), nullptr);
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(mock_device_without_swapchain, "vkDestroyBuffer"), nullptr);
+
+    // GIPA also gates destroy hooks on downstream GIPA while returning layer-provided debug commands unconditionally.
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetInstanceProcAddr(mock_instance_with_swapchain, "vkDestroySwapchainKHR"), intercepted);
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetInstanceProcAddr(mock_instance_without_swapchain, "vkDestroySwapchainKHR"), nullptr);
+    EXPECT_EQ(layersvt::LayerBaseTestPeer::GetInstanceProcAddr(mock_instance_without_swapchain, "vkDestroyBuffer"), nullptr);
+    EXPECT_NE(layersvt::LayerBaseTestPeer::GetInstanceProcAddr(mock_instance_without_swapchain, "vkSetDebugUtilsObjectNameEXT"),
+              nullptr);
+    EXPECT_NE(layersvt::LayerBaseTestPeer::GetDeviceProcAddr(mock_device_without_swapchain, "vkSetDebugUtilsObjectNameEXT"),
+              nullptr);
 
     DebugMarker::Get().SetDebugObjectName((uint64_t)mock_device_with_swapchain, VK_OBJECT_TYPE_SWAPCHAIN_KHR, 0x1, "Swapchain");
     reinterpret_cast<PFN_vkDestroySwapchainKHR>(intercepted)(mock_device_with_swapchain, (VkSwapchainKHR)0x1, nullptr);
