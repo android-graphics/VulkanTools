@@ -18,17 +18,39 @@
 #pragma once
 
 #include <vulkan/vulkan.h>
-#include <mutex>
-#include <unordered_map>
 
-class CpuTiming {
+#include "common/layer_base.h"
+
+class CpuTiming : public layersvt::LayerBase {
    public:
-    static CpuTiming& Get();
+    CpuTiming();
+    ~CpuTiming() override = default;
 
-    void SetVkInstance(VkPhysicalDevice phys_dev, VkInstance instance);
-    VkInstance GetVkInstance(VkPhysicalDevice phys_dev);
+   protected:
+    const layersvt::LayerManifest* GetLayerManifest() const override;
+
+    PFN_vkVoidFunction GetInstanceProcAddr(VkInstance instance, const char* command_name) override;
+    PFN_vkVoidFunction GetDeviceProcAddr(VkDevice device, const char* command_name) override;
+    VkResult CreateInstance(const VkInstanceCreateInfo* create_info, const VkAllocationCallbacks* allocator,
+                            VkInstance* instance) override;
+    void DestroyInstance(VkInstance instance, const VkAllocationCallbacks* allocator) override;
+    VkResult CreateDevice(VkPhysicalDevice physical_device, const VkDeviceCreateInfo* create_info,
+                          const VkAllocationCallbacks* allocator, VkDevice* device) override;
+    void DestroyDevice(VkDevice device, const VkAllocationCallbacks* allocator) override;
+    VkResult EnumerateInstanceLayerProperties(uint32_t* property_count, VkLayerProperties* properties) override;
+    VkResult EnumerateInstanceExtensionProperties(const char* layer_name, uint32_t* property_count,
+                                                  VkExtensionProperties* properties) override;
+    VkResult EnumerateDeviceLayerProperties(VkPhysicalDevice physical_device, uint32_t* property_count,
+                                            VkLayerProperties* properties) override;
+    VkResult EnumerateDeviceExtensionProperties(VkPhysicalDevice physical_device, const char* layer_name,
+                                                uint32_t* property_count,
+                                                VkExtensionProperties* properties) override;
+    VkResult GetPhysicalDeviceToolProperties(VkPhysicalDevice physical_device, uint32_t* tool_count,
+                                             VkPhysicalDeviceToolPropertiesEXT* tool_properties) override;
+
+    PFN_vkVoidFunction GetLayerInstanceCommand(VkInstance instance, const char* name) override;
+    PFN_vkVoidFunction GetLayerDeviceCommand(VkDevice device, const char* name) override;
 
    private:
-    std::mutex map_mutex_;
-    std::unordered_map<VkPhysicalDevice, VkInstance> vk_instance_map_;
+    static void EnsurePerfettoInitialized();
 };
