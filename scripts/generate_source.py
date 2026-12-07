@@ -82,10 +82,6 @@ def RunGenerators(api: str, registry: str, video_registry: str, directory: str, 
             'generator' : CpuTimingGenerator,
             'genCombined': True,
         },
-        'cputiming_implementation.h' : {
-            'generator' : CpuTimingGenerator,
-            'genCombined': True,
-        },
     }
 
     unknownTargets = [x for x in (targetFilter if targetFilter else []) if x not in generators.keys()]
