@@ -19,6 +19,8 @@
  * Author: Jon Ashburn <jon@lunarg.com>
  * Author: Tony Barbour <tony@lunarg.com>
  */
+#include "screenshot.h"
+
 #include <vulkan/utility/vk_format_utils.h>
 #include <memory>
 #include <stdio.h>
@@ -58,16 +60,14 @@
 #include <sys/system_properties.h>
 #endif
 
-#include "vk_layer_table.h"
 #include "screenshot_parsing.h"
 #include "screenshot_perfetto.h"
 #include "screenshot_writer.h"
+#include "common/dispatch_downstream.h"
 
 using namespace std;
 
 namespace screenshot {
-
-#define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
 
 std::mutex globalLock;
 
@@ -85,13 +85,6 @@ std::atomic_bool pauseCapture(false);
 std::unique_ptr<ScreenshotWriter> screenshotWriter;
 
 enum class ColorSpaceFormat { UNDEFINED, UNORM, SNORM, USCALED, SSCALED, UINT, SINT, SRGB };
-
-// unordered map: associates Vulkan dispatchable objects to a dispatch table
-typedef struct {
-    VkuDeviceDispatchTable* device_dispatch_table;
-    PFN_vkSetDeviceLoaderData pfn_dev_init;
-} DispatchMapStruct;
-static unordered_map<VkDevice, DispatchMapStruct*> dispatchMap;
 
 // unordered map: associates a swap chain with a device, image extent, format,
 // and list of images
@@ -125,12 +118,6 @@ struct DeviceMapStruct {
     VkPhysicalDevice physicalDevice;
 };
 static unordered_map<VkDevice, DeviceMapStruct*> deviceMap;
-
-// unordered map: associates a physical device with an instance
-typedef struct {
-    VkInstance instance;
-} PhysDeviceMapStruct;
-static unordered_map<VkPhysicalDevice, PhysDeviceMapStruct> physDeviceMap;
 
 class Settings {
    public:
@@ -418,14 +405,6 @@ static bool memory_type_from_properties(VkPhysicalDeviceMemoryProperties* memory
     return false;
 }
 
-static DispatchMapStruct* get_dispatch_info(VkDevice dev) {
-    auto it = dispatchMap.find(dev);
-    if (it == dispatchMap.end())
-        return NULL;
-    else
-        return it->second;
-}
-
 static DeviceMapStruct* get_device_info(VkDevice dev) {
     auto it = deviceMap.find(dev);
     if (it == deviceMap.end())
@@ -485,28 +464,20 @@ static void shutdown_screenshot() {
     waitScreenshotThreadIsOver();
 }
 
-struct ScreenshotThreadCleanup {
-    ~ScreenshotThreadCleanup() { shutdown_screenshot(); }
-};
-// Make sure shutdown_screenshot is called even if DestroyInstance is not called.
-ScreenshotThreadCleanup screenshot_thread_cleanup;
-
 VkQueue getQueueForScreenshot(VkDevice device) {
     // Find a queue that we can use for taking a screenshot
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t count;
     VkBool32 graphicsCapable = VK_FALSE;
     VkBool32 presentCapable = VK_FALSE;
-    VkuInstanceDispatchTable* pInstanceTable;
     DeviceMapStruct* devMap = get_device_info(device);
     if (NULL == devMap) {
         assert(0);
         return queue;
     }
 
-    pInstanceTable = instance_dispatch_table(physDeviceMap[devMap->physicalDevice].instance);
-    assert(pInstanceTable);
-    pInstanceTable->GetPhysicalDeviceQueueFamilyProperties(devMap->physicalDevice, &count, NULL);
+    layersvt::DispatchDownstream<&VkuInstanceDispatchTable::GetPhysicalDeviceQueueFamilyProperties>(devMap->physicalDevice, &count,
+                                                                                                    nullptr);
 
     std::vector<VkQueueFamilyProperties> queueProps(count);
 
@@ -516,16 +487,16 @@ VkQueue getQueueForScreenshot(VkDevice device) {
 #endif
 
     if (queueProps.size() > 0) {
-        pInstanceTable->GetPhysicalDeviceQueueFamilyProperties(devMap->physicalDevice, &count, queueProps.data());
+        layersvt::DispatchDownstream<&VkuInstanceDispatchTable::GetPhysicalDeviceQueueFamilyProperties>(devMap->physicalDevice,
+                                                                                                        &count, queueProps.data());
 
         // Iterate over all queues for this device, searching for a queue that is graphics and present capable
         for (auto it = deviceMap[device]->queues.begin(); it != deviceMap[device]->queues.end(); it++) {
             queue = *it;
             graphicsCapable = ((queueProps[deviceMap[device]->queueIndexMap[queue]].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0);
 #if defined(_WIN32)
-            presentCapable =
-                instance_dispatch_table(devMap->physicalDevice)
-                    ->GetPhysicalDeviceWin32PresentationSupportKHR(devMap->physicalDevice, deviceMap[device]->queueIndexMap[queue]);
+            presentCapable = layersvt::DispatchDownstream<&VkuInstanceDispatchTable::GetPhysicalDeviceWin32PresentationSupportKHR>(
+                devMap->physicalDevice, deviceMap[device]->queueIndexMap[queue]);
 #elif not defined(__ANDROID__)
             // Everything else not Windows or Android
             // TODO: Make a function call to get present support from vkGetPhysicalDeviceXlibPresentationSupportKHR,
@@ -794,7 +765,6 @@ struct ScreenshotQueueData {
     VkDevice device = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkImage image1 = VK_NULL_HANDLE;  // source image
-    VkuDeviceDispatchTable* pTableDevice = nullptr;
     uint32_t dstWidth = 0;
     uint32_t dstHeight = 0;
     int dstNumChannels = 0;
@@ -815,16 +785,17 @@ struct ScreenshotQueueData {
 };
 
 ScreenshotQueueData::~ScreenshotQueueData() {
-    if (mem2) pTableDevice->FreeMemory(device, mem2, NULL);
-    if (image2) pTableDevice->DestroyImage(device, image2, NULL);
+    if (mem2) layersvt::DispatchDownstream<&VkuDeviceDispatchTable::FreeMemory>(device, mem2, nullptr);
+    if (image2) layersvt::DispatchDownstream<&VkuDeviceDispatchTable::DestroyImage>(device, image2, nullptr);
 
-    if (mem3) pTableDevice->FreeMemory(device, mem3, NULL);
-    if (image3) pTableDevice->DestroyImage(device, image3, NULL);
+    if (mem3) layersvt::DispatchDownstream<&VkuDeviceDispatchTable::FreeMemory>(device, mem3, nullptr);
+    if (image3) layersvt::DispatchDownstream<&VkuDeviceDispatchTable::DestroyImage>(device, image3, nullptr);
 
-    if (commandBuffer) pTableDevice->FreeCommandBuffers(device, commandPool, 1, &commandBuffer);
-    if (commandPool) pTableDevice->DestroyCommandPool(device, commandPool, NULL);
-    if (semaphore) pTableDevice->DestroySemaphore(device, semaphore, NULL);
-    if (fence) pTableDevice->DestroyFence(device, fence, NULL);
+    if (commandBuffer)
+        layersvt::DispatchDownstream<&VkuDeviceDispatchTable::FreeCommandBuffers>(device, commandPool, 1, &commandBuffer);
+    if (commandPool) layersvt::DispatchDownstream<&VkuDeviceDispatchTable::DestroyCommandPool>(device, commandPool, nullptr);
+    if (semaphore) layersvt::DispatchDownstream<&VkuDeviceDispatchTable::DestroySemaphore>(device, semaphore, nullptr);
+    if (fence) layersvt::DispatchDownstream<&VkuDeviceDispatchTable::DestroyFence>(device, fence, nullptr);
 }
 
 bool FileScreenshotWriter::write(const char* pixels, int width, int height, int numChannels, int rowPitch, int frameNumber) {
@@ -931,6 +902,42 @@ bool PerfettoScreenshotWriter::write(const char* pixels, int width, int height, 
 std::list<std::shared_ptr<ScreenshotQueueData>> screenshotsData;
 std::unordered_map<VkImage, std::list<std::shared_ptr<ScreenshotQueueData>>> screenshotDataCache;
 
+static bool g_screenshot_statics_alive = false;
+
+static void cleanupBeforeLayerDestroy() {
+    if (!g_screenshot_statics_alive) return;
+
+    bool should_shutdown = false;
+    {
+        std::lock_guard<std::mutex> lock(globalLock);
+        should_shutdown = screenshotThreadStarted;
+    }
+    if (should_shutdown) {
+        shutdown_screenshot();
+        std::lock_guard<std::mutex> lock(globalLock);
+        shutdownScreenshotThread = false;
+    }
+
+    std::list<std::shared_ptr<ScreenshotQueueData>> local_screenshots_data;
+    std::unordered_map<VkImage, std::list<std::shared_ptr<ScreenshotQueueData>>> local_screenshot_data_cache;
+    {
+        std::lock_guard<std::mutex> lock(globalLock);
+        local_screenshots_data.swap(screenshotsData);
+        local_screenshot_data_cache.swap(screenshotDataCache);
+    }
+}
+
+struct ScreenshotThreadCleanup {
+    ScreenshotThreadCleanup() { g_screenshot_statics_alive = true; }
+    ~ScreenshotThreadCleanup() {
+        cleanupBeforeLayerDestroy();
+        g_screenshot_statics_alive = false;
+    }
+};
+// Make sure shutdown_screenshot and queued ScreenshotQueueData cleanup run even if DestroyInstance
+// is not called, before static containers and LayerBase are destroyed.
+ScreenshotThreadCleanup screenshot_thread_cleanup;
+
 bool prepareScreenshotData(ScreenshotQueueData& data, VkImage image1) {
     PROFILE("screenshot.prepare");
     VkResult err;
@@ -940,12 +947,6 @@ bool prepareScreenshotData(ScreenshotQueueData& data, VkImage image1) {
     // by the other functions hooked in this layer.
     VkDevice device = imageMap[image1].device;
     VkPhysicalDevice physicalDevice = deviceMap[device]->physicalDevice;
-    VkInstance instance = physDeviceMap[physicalDevice].instance;
-    DispatchMapStruct* dispMap = get_dispatch_info(device);
-    if (NULL == dispMap) {
-        assert(0);
-        return false;
-    }
     VkQueue queue = getQueueForScreenshot(device);
     if (!queue) {
 #ifdef ANDROID
@@ -955,11 +956,6 @@ bool prepareScreenshotData(ScreenshotQueueData& data, VkImage image1) {
 #endif
         return false;
     }
-    VkuDeviceDispatchTable* pTableDevice = dispMap->device_dispatch_table;
-    VkuDeviceDispatchTable* pTableQueue =
-        get_dispatch_info(static_cast<VkDevice>(static_cast<void*>(queue)))->device_dispatch_table;
-    VkuInstanceDispatchTable* pInstanceTable;
-    pInstanceTable = instance_dispatch_table(instance);
 
     // Gather incoming image info and check image format for compatibility with
     // the target format.
@@ -988,7 +984,6 @@ bool prepareScreenshotData(ScreenshotQueueData& data, VkImage image1) {
     data.dstNumChannels = vkuFormatComponentCount(destformat);
     data.device = device;
     data.swapchain = imageMap[image1].swapchain;
-    data.pTableDevice = pTableDevice;
 
     // General Approach
     //
@@ -1024,7 +1019,8 @@ bool prepareScreenshotData(ScreenshotQueueData& data, VkImage image1) {
     // the same.  In this case, just do a COPY.
 
     VkFormatProperties targetFormatProps;
-    pInstanceTable->GetPhysicalDeviceFormatProperties(physicalDevice, destformat, &targetFormatProps);
+    layersvt::DispatchDownstream<&VkuInstanceDispatchTable::GetPhysicalDeviceFormatProperties>(physicalDevice, destformat,
+                                                                                               &targetFormatProps);
     bool need2steps = false;
     bool copyOnly = false;
     if (destformat == format && width == data.dstWidth && height == data.dstHeight) {
@@ -1087,40 +1083,41 @@ bool prepareScreenshotData(ScreenshotQueueData& data, VkImage image1) {
 
     // Create image2 and allocate its memory.  It could be the intermediate or
     // final image.
-    err = pTableDevice->CreateImage(device, &imgCreateInfo2, NULL, &data.image2);
+    err = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CreateImage>(device, &imgCreateInfo2, nullptr, &data.image2);
     assert(!err);
     if (VK_SUCCESS != err) return false;
-    pTableDevice->GetImageMemoryRequirements(device, data.image2, &memRequirements);
+    layersvt::DispatchDownstream<&VkuDeviceDispatchTable::GetImageMemoryRequirements>(device, data.image2, &memRequirements);
     memAllocInfo.allocationSize = memRequirements.size;
-    pInstanceTable->GetPhysicalDeviceMemoryProperties(physicalDevice, &memoryProperties);
+    layersvt::DispatchDownstream<&VkuInstanceDispatchTable::GetPhysicalDeviceMemoryProperties>(physicalDevice, &memoryProperties);
     pass = memory_type_from_properties(&memoryProperties, memRequirements.memoryTypeBits,
                                        need2steps ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
                                        &memAllocInfo.memoryTypeIndex);
     assert(pass);
     (void)pass;
-    err = pTableDevice->AllocateMemory(device, &memAllocInfo, NULL, &data.mem2);
+    err = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::AllocateMemory>(device, &memAllocInfo, nullptr, &data.mem2);
     assert(!err);
     if (VK_SUCCESS != err) return false;
-    err = pTableQueue->BindImageMemory(device, data.image2, data.mem2, 0);
+    err = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::BindImageMemory>(device, data.image2, data.mem2, 0);
     assert(!err);
     if (VK_SUCCESS != err) return false;
 
     // Create image3 and allocate its memory, if needed.
     if (need2steps) {
-        err = pTableDevice->CreateImage(device, &imgCreateInfo3, NULL, &data.image3);
+        err = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CreateImage>(device, &imgCreateInfo3, nullptr, &data.image3);
         assert(!err);
         if (VK_SUCCESS != err) return false;
-        pTableDevice->GetImageMemoryRequirements(device, data.image3, &memRequirements);
+        layersvt::DispatchDownstream<&VkuDeviceDispatchTable::GetImageMemoryRequirements>(device, data.image3, &memRequirements);
         memAllocInfo.allocationSize = memRequirements.size;
-        pInstanceTable->GetPhysicalDeviceMemoryProperties(physicalDevice, &memoryProperties);
+        layersvt::DispatchDownstream<&VkuInstanceDispatchTable::GetPhysicalDeviceMemoryProperties>(physicalDevice,
+                                                                                                   &memoryProperties);
         pass = memory_type_from_properties(&memoryProperties, memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
                                            &memAllocInfo.memoryTypeIndex);
         assert(pass);
         (void)pass;
-        err = pTableDevice->AllocateMemory(device, &memAllocInfo, NULL, &data.mem3);
+        err = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::AllocateMemory>(device, &memAllocInfo, nullptr, &data.mem3);
         assert(!err);
         if (VK_SUCCESS != err) return false;
-        err = pTableQueue->BindImageMemory(device, data.image3, data.mem3, 0);
+        err = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::BindImageMemory>(device, data.image3, data.mem3, 0);
         assert(!err);
         if (VK_SUCCESS != err) return false;
     }
@@ -1134,33 +1131,35 @@ bool prepareScreenshotData(ScreenshotQueueData& data, VkImage image1) {
     cmd_pool_info.queueFamilyIndex = it->second;
     cmd_pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 
-    err = pTableDevice->CreateCommandPool(device, &cmd_pool_info, NULL, &data.commandPool);
+    err = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CreateCommandPool>(device, &cmd_pool_info, nullptr,
+                                                                                   &data.commandPool);
     assert(!err);
 
     // Set up the command buffer.
-    const VkCommandBufferAllocateInfo allocCommandBufferInfo = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL,
+    const VkCommandBufferAllocateInfo allocCommandBufferInfo = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
                                                                 data.commandPool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    err = pTableDevice->AllocateCommandBuffers(device, &allocCommandBufferInfo, &data.commandBuffer);
+    err = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::AllocateCommandBuffers>(device, &allocCommandBufferInfo,
+                                                                                        &data.commandBuffer);
     assert(!err);
     if (VK_SUCCESS != err) return false;
-
-    VkuDeviceDispatchTable* pTableCommandBuffer = dispMap->device_dispatch_table;
 
     // We have just created a dispatchable object, but the dispatch table has
     // not been placed in the object yet.  When a "normal" application creates
     // a command buffer, the dispatch table is installed by the top-level api
     // binding (trampoline.c). But here, we have to do it ourselves.
-    if (dispMap->pfn_dev_init) {
-        err = dispMap->pfn_dev_init(device, (void*)data.commandBuffer);
-        assert(!err);
-    }
+    PFN_vkSetDeviceLoaderData pfn_dev_init = Screenshot::GetDeviceLoaderDataCallback(device);
+    assert(pfn_dev_init != nullptr);
+    if (pfn_dev_init == nullptr) return false;
+    err = pfn_dev_init(device, data.commandBuffer);
+    assert(err == VK_SUCCESS);
+    if (err != VK_SUCCESS) return false;
 
     const VkCommandBufferBeginInfo commandBufferBeginInfo = {
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         NULL,
         0,
     };
-    err = pTableCommandBuffer->BeginCommandBuffer(data.commandBuffer, &commandBufferBeginInfo);
+    err = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::BeginCommandBuffer>(data.commandBuffer, &commandBufferBeginInfo);
     assert(!err);
 
     // This barrier is used to transition from/to present Layout
@@ -1205,18 +1204,20 @@ bool prepareScreenshotData(ScreenshotQueueData& data, VkImage image1) {
 
     // The source image needs to be transitioned from present to transfer
     // source.
-    pTableCommandBuffer->CmdPipelineBarrier(data.commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, dstStages, 0, 0, NULL, 0,
-                                            NULL, 1, &presentMemoryBarrier);
+    layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CmdPipelineBarrier>(
+        data.commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, dstStages, 0, 0, nullptr, 0, nullptr, 1, &presentMemoryBarrier);
 
     // image2 needs to be transitioned from its undefined state to transfer
     // destination.
-    pTableCommandBuffer->CmdPipelineBarrier(data.commandBuffer, srcStages, dstStages, 0, 0, NULL, 0, NULL, 1, &destMemoryBarrier);
+    layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CmdPipelineBarrier>(data.commandBuffer, srcStages, dstStages, 0, 0,
+                                                                              nullptr, 0, nullptr, 1, &destMemoryBarrier);
 
     if (copyOnly) {
         const VkImageCopy imageCopyRegion = {
             {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {width, height, 1}};
-        pTableCommandBuffer->CmdCopyImage(data.commandBuffer, image1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, data.image2,
-                                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &imageCopyRegion);
+        layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CmdCopyImage>(
+            data.commandBuffer, image1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, data.image2, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+            &imageCopyRegion);
     } else {
         VkImageBlit imageBlitRegion = {};
         imageBlitRegion.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1234,14 +1235,15 @@ bool prepareScreenshotData(ScreenshotQueueData& data, VkImage image1) {
         imageBlitRegion.dstOffsets[1].y = data.dstHeight;
         imageBlitRegion.dstOffsets[1].z = 1;
 
-        pTableCommandBuffer->CmdBlitImage(data.commandBuffer, image1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, data.image2,
-                                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &imageBlitRegion, VK_FILTER_NEAREST);
+        layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CmdBlitImage>(
+            data.commandBuffer, image1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, data.image2, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+            &imageBlitRegion, VK_FILTER_NEAREST);
         if (need2steps) {
             // image 3 needs to be transitioned from its undefined state to a
             // transfer destination.
             destMemoryBarrier.image = data.image3;
-            pTableCommandBuffer->CmdPipelineBarrier(data.commandBuffer, srcStages, dstStages, 0, 0, NULL, 0, NULL, 1,
-                                                    &destMemoryBarrier);
+            layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CmdPipelineBarrier>(
+                data.commandBuffer, srcStages, dstStages, 0, 0, nullptr, 0, nullptr, 1, &destMemoryBarrier);
 
             // Transition image2 so that it can be read for the upcoming copy to
             // image 3.
@@ -1250,8 +1252,8 @@ bool prepareScreenshotData(ScreenshotQueueData& data, VkImage image1) {
             destMemoryBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             destMemoryBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
             destMemoryBarrier.image = data.image2;
-            pTableCommandBuffer->CmdPipelineBarrier(data.commandBuffer, srcStages, dstStages, 0, 0, NULL, 0, NULL, 1,
-                                                    &destMemoryBarrier);
+            layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CmdPipelineBarrier>(
+                data.commandBuffer, srcStages, dstStages, 0, 0, nullptr, 0, nullptr, 1, &destMemoryBarrier);
 
             // This step essentially untiles the image.
             const VkImageCopy imageCopyRegion = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -1259,16 +1261,17 @@ bool prepareScreenshotData(ScreenshotQueueData& data, VkImage image1) {
                                                  {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                                  {0, 0, 0},
                                                  {data.dstWidth, data.dstHeight, 1}};
-            pTableCommandBuffer->CmdCopyImage(data.commandBuffer, data.image2, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, data.image3,
-                                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &imageCopyRegion);
+            layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CmdCopyImage>(
+                data.commandBuffer, data.image2, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, data.image3,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &imageCopyRegion);
             generalMemoryBarrier.image = data.image3;
         }
     }
 
     // The destination needs to be transitioned from the optimal copy format to
     // the format we can read with the CPU.
-    pTableCommandBuffer->CmdPipelineBarrier(data.commandBuffer, srcStages, dstStages, 0, 0, NULL, 0, NULL, 1,
-                                            &generalMemoryBarrier);
+    layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CmdPipelineBarrier>(data.commandBuffer, srcStages, dstStages, 0, 0,
+                                                                              nullptr, 0, nullptr, 1, &generalMemoryBarrier);
 
     // Restore the swap chain image layout to what it was before.
     // This may not be strictly needed, but it is generally good to restore
@@ -1277,21 +1280,23 @@ bool prepareScreenshotData(ScreenshotQueueData& data, VkImage image1) {
     presentMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     presentMemoryBarrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     presentMemoryBarrier.dstAccessMask = 0;
-    pTableCommandBuffer->CmdPipelineBarrier(data.commandBuffer, srcStages, dstStages, 0, 0, NULL, 0, NULL, 1,
-                                            &presentMemoryBarrier);
+    layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CmdPipelineBarrier>(data.commandBuffer, srcStages, dstStages, 0, 0,
+                                                                              nullptr, 0, nullptr, 1, &presentMemoryBarrier);
 
-    err = pTableCommandBuffer->EndCommandBuffer(data.commandBuffer);
+    err = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::EndCommandBuffer>(data.commandBuffer);
     assert(!err);
 
     VkSemaphoreCreateInfo semaphoreInfo = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    if (pTableDevice->CreateSemaphore(device, &semaphoreInfo, nullptr, &data.semaphore) != VK_SUCCESS) {
+    if (layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CreateSemaphore>(device, &semaphoreInfo, nullptr, &data.semaphore) !=
+        VK_SUCCESS) {
         return false;
     }
 
     VkFenceCreateInfo fenceInfo = {};
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
 
-    if (pTableDevice->CreateFence(device, &fenceInfo, nullptr, &data.fence) != VK_SUCCESS) {
+    if (layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CreateFence>(device, &fenceInfo, nullptr, &data.fence) !=
+        VK_SUCCESS) {
         return false;
     }
 
@@ -1319,7 +1324,7 @@ static bool queueScreenshot(ScreenshotQueueData& data, VkImage image1, const VkP
             return false;
         }
     } else {
-        if (data.pTableDevice->ResetFences(data.device, 1, &data.fence) != VK_SUCCESS) {
+        if (layersvt::DispatchDownstream<&VkuDeviceDispatchTable::ResetFences>(data.device, 1, &data.fence) != VK_SUCCESS) {
             assert(false);
             return false;
         }
@@ -1347,10 +1352,7 @@ static bool queueScreenshot(ScreenshotQueueData& data, VkImage image1, const VkP
         return false;
     }
 
-    VkuDeviceDispatchTable* pTableQueue =
-        get_dispatch_info(static_cast<VkDevice>(static_cast<void*>(queue)))->device_dispatch_table;
-
-    VkResult err = pTableQueue->QueueSubmit(queue, 1, &submitInfo, data.fence);
+    VkResult err = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::QueueSubmit>(queue, 1, &submitInfo, data.fence);
     assert(!err);
 
     return true;
@@ -1410,12 +1412,14 @@ static void writeScreenshot(ScreenshotQueueData& data) {
     VkSubresourceLayout srLayout;
     const char* pixels;
     if (data.image3 == VK_NULL_HANDLE) {
-        data.pTableDevice->GetImageSubresourceLayout(data.device, data.image2, &sr, &srLayout);
-        VkResult err = data.pTableDevice->MapMemory(data.device, data.mem2, 0, VK_WHOLE_SIZE, 0, (void**)&pixels);
+        layersvt::DispatchDownstream<&VkuDeviceDispatchTable::GetImageSubresourceLayout>(data.device, data.image2, &sr, &srLayout);
+        VkResult err = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::MapMemory>(data.device, data.mem2, 0, VK_WHOLE_SIZE, 0,
+                                                                                        (void**)&pixels);
         if (VK_SUCCESS != err) return;
     } else {
-        data.pTableDevice->GetImageSubresourceLayout(data.device, data.image3, &sr, &srLayout);
-        VkResult err = data.pTableDevice->MapMemory(data.device, data.mem3, 0, VK_WHOLE_SIZE, 0, (void**)&pixels);
+        layersvt::DispatchDownstream<&VkuDeviceDispatchTable::GetImageSubresourceLayout>(data.device, data.image3, &sr, &srLayout);
+        VkResult err = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::MapMemory>(data.device, data.mem3, 0, VK_WHOLE_SIZE, 0,
+                                                                                        (void**)&pixels);
         if (VK_SUCCESS != err) return;
     }
 
@@ -1476,14 +1480,15 @@ static void writeScreenshot(ScreenshotQueueData& data) {
     screenshotWriter->write(write_data, final_width, final_height, data.dstNumChannels, rowPitch, data.frameNumber);
 
     if (data.image3 == VK_NULL_HANDLE) {
-        data.pTableDevice->UnmapMemory(data.device, data.mem2);
+        layersvt::DispatchDownstream<&VkuDeviceDispatchTable::UnmapMemory>(data.device, data.mem2);
     } else {
-        data.pTableDevice->UnmapMemory(data.device, data.mem3);
+        layersvt::DispatchDownstream<&VkuDeviceDispatchTable::UnmapMemory>(data.device, data.mem3);
     }
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator,
-                                              VkInstance* pInstance) {
+void Screenshot::PreCreateInstance(VkInstanceCreateInfo* create_info, const VkAllocationCallbacks* allocator) {
+    (void)create_info;
+    (void)allocator;
 #if defined(_WIN32) && defined(_CRTDBG_MODE_FILE)
 #if !defined(NDEBUG)
     _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
@@ -1495,158 +1500,54 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* pCreat
     _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
     _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
 #endif
-    VkLayerInstanceCreateInfo* chain_info = get_chain_info(pCreateInfo, VK_LAYER_LINK_INFO);
-
-    assert(chain_info->u.pLayerInfo);
-    PFN_vkGetInstanceProcAddr fpGetInstanceProcAddr = chain_info->u.pLayerInfo->pfnNextGetInstanceProcAddr;
-    assert(fpGetInstanceProcAddr);
-    PFN_vkCreateInstance fpCreateInstance = (PFN_vkCreateInstance)fpGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
-    if (fpCreateInstance == NULL) {
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-
-    // Advance the link info for the next element on the chain
-    chain_info->u.pLayerInfo = chain_info->u.pLayerInfo->pNext;
-
-    VkResult result = fpCreateInstance(pCreateInfo, pAllocator, pInstance);
-    if (result != VK_SUCCESS) return result;
-
-    initInstanceTable(*pInstance, fpGetInstanceProcAddr);
-
-    init_screenshot(pCreateInfo, pAllocator);
-
-    return result;
 }
 
-VKAPI_ATTR void VKAPI_CALL DestroyInstance(VkInstance instance, const VkAllocationCallbacks* pAllocator) {
+void Screenshot::PostCreateInstance(VkInstance instance, const VkInstanceCreateInfo* create_info,
+                                    const VkAllocationCallbacks* allocator) {
+    (void)instance;
+    init_screenshot(create_info, allocator);
+}
+
+void Screenshot::PreDestroyInstance(VkInstance instance, const VkAllocationCallbacks* allocator) {
+    (void)instance;
+    // TODO: screenshot doesn't support multiple instances at the same time. The writer thread and
+    // globalLayerSettingSet are process-wide, so destroying any instance stops capture for all of them.
     shutdown_screenshot();
 
     {
         std::lock_guard<std::mutex> lg(globalLock);
-        vkuDestroyLayerSettingSet(globalLayerSettingSet, pAllocator);
+        vkuDestroyLayerSettingSet(globalLayerSettingSet, allocator);
         globalLayerSettingSet = VK_NULL_HANDLE;
     }
-
-    VkuInstanceDispatchTable* pTable = instance_dispatch_table(instance);
-    pTable->DestroyInstance(instance, pAllocator);
-
-    // TODO - screenshot doesn't support multiple instances at the same time
 }
 
-static void createDeviceRegisterExtensions(const VkDeviceCreateInfo* pCreateInfo, VkDevice device) {
-    uint32_t i;
-    DispatchMapStruct* dispMap = get_dispatch_info(device);
-    DeviceMapStruct* devMap = get_device_info(device);
-    VkuDeviceDispatchTable* pDisp = dispMap->device_dispatch_table;
-    PFN_vkGetDeviceProcAddr gpa = pDisp->GetDeviceProcAddr;
-    pDisp->CreateSwapchainKHR = (PFN_vkCreateSwapchainKHR)gpa(device, "vkCreateSwapchainKHR");
-    pDisp->GetSwapchainImagesKHR = (PFN_vkGetSwapchainImagesKHR)gpa(device, "vkGetSwapchainImagesKHR");
-    pDisp->AcquireNextImageKHR = (PFN_vkAcquireNextImageKHR)gpa(device, "vkAcquireNextImageKHR");
-    pDisp->QueuePresentKHR = (PFN_vkQueuePresentKHR)gpa(device, "vkQueuePresentKHR");
-    devMap->wsi_enabled = false;
-    for (i = 0; i < pCreateInfo->enabledExtensionCount; i++) {
-        if (strcmp(pCreateInfo->ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) devMap->wsi_enabled = true;
-    }
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDeviceCreateInfo* pCreateInfo,
-                                            const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
-    VkLayerDeviceCreateInfo* chain_info = get_chain_info(pCreateInfo, VK_LAYER_LINK_INFO);
-
-    assert(chain_info->u.pLayerInfo);
-    PFN_vkGetInstanceProcAddr fpGetInstanceProcAddr = chain_info->u.pLayerInfo->pfnNextGetInstanceProcAddr;
-    PFN_vkGetDeviceProcAddr fpGetDeviceProcAddr = chain_info->u.pLayerInfo->pfnNextGetDeviceProcAddr;
-    VkInstance instance = physDeviceMap[gpu].instance;
-    PFN_vkCreateDevice fpCreateDevice = (PFN_vkCreateDevice)fpGetInstanceProcAddr(instance, "vkCreateDevice");
-    if (fpCreateDevice == NULL) {
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-
-    // Advance the link info for the next element on the chain
-    chain_info->u.pLayerInfo = chain_info->u.pLayerInfo->pNext;
-
-    VkResult result = fpCreateDevice(gpu, pCreateInfo, pAllocator, pDevice);
-    if (result != VK_SUCCESS) {
-        return result;
-    }
-
-    assert(deviceMap.find(*pDevice) == deviceMap.end());
+void Screenshot::PostCreateDevice(VkDevice device, VkPhysicalDevice physical_device, const VkDeviceCreateInfo* create_info,
+                                  const VkAllocationCallbacks* allocator) {
+    (void)allocator;
+    std::lock_guard<std::mutex> lock(globalLock);
+    assert(deviceMap.find(device) == deviceMap.end());
     DeviceMapStruct* deviceMapElem = new DeviceMapStruct;
-    deviceMap[*pDevice] = deviceMapElem;
-    assert(dispatchMap.find(*pDevice) == dispatchMap.end());
-    DispatchMapStruct* dispatchMapElem = new DispatchMapStruct;
-    dispatchMap[*pDevice] = dispatchMapElem;
-
-    // Setup device dispatch table
-    dispatchMapElem->device_dispatch_table = new VkuDeviceDispatchTable;
-    vkuInitDeviceDispatchTable(*pDevice, dispatchMapElem->device_dispatch_table, fpGetDeviceProcAddr);
-
-    createDeviceRegisterExtensions(pCreateInfo, *pDevice);
+    deviceMap[device] = deviceMapElem;
+    deviceMapElem->wsi_enabled = false;
+    for (uint32_t i = 0; i < create_info->enabledExtensionCount; i++) {
+        if (strcmp(create_info->ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0)
+            deviceMapElem->wsi_enabled = true;
+    }
     // Create a mapping from a device to a physicalDevice
-    deviceMapElem->physicalDevice = gpu;
-
-    // store the loader callback for initializing created dispatchable objects
-    chain_info = get_chain_info(pCreateInfo, VK_LOADER_DATA_CALLBACK);
-    if (chain_info) {
-        dispatchMapElem->pfn_dev_init = chain_info->u.pfnSetDeviceLoaderData;
-    } else {
-        dispatchMapElem->pfn_dev_init = NULL;
-    }
-    return result;
+    deviceMapElem->physicalDevice = physical_device;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL EnumeratePhysicalDevices(VkInstance instance, uint32_t* pPhysicalDeviceCount,
-                                                        VkPhysicalDevice* pPhysicalDevices) {
-    VkResult result;
-
-    VkuInstanceDispatchTable* pTable = instance_dispatch_table(instance);
-    result = pTable->EnumeratePhysicalDevices(instance, pPhysicalDeviceCount, pPhysicalDevices);
-    if (result == VK_SUCCESS && *pPhysicalDeviceCount > 0 && pPhysicalDevices) {
-        for (uint32_t i = 0; i < *pPhysicalDeviceCount; i++) {
-            // Create a mapping from a physicalDevice to an instance
-            physDeviceMap[pPhysicalDevices[i]].instance = instance;
-        }
-    }
-    return result;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL EnumeratePhysicalDeviceGroups(VkInstance instance, uint32_t* pPhysicalDeviceGroupCount,
-                                                             VkPhysicalDeviceGroupProperties* pPhysicalDeviceGroupProperties) {
-    VkResult result;
-    VkuInstanceDispatchTable* pTable = instance_dispatch_table(instance);
-    result = pTable->EnumeratePhysicalDeviceGroups(instance, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties);
-    if (result == VK_SUCCESS && *pPhysicalDeviceGroupCount > 0 && pPhysicalDeviceGroupProperties) {
-        for (uint32_t i = 0; i < *pPhysicalDeviceGroupCount; i++) {
-            for (uint32_t j = 0; j < pPhysicalDeviceGroupProperties[i].physicalDeviceCount; j++) {
-                // Create a mapping from each physicalDevice to an instance
-                physDeviceMap[pPhysicalDeviceGroupProperties[i].physicalDevices[j]].instance = instance;
-            }
-        }
-    }
-    return VK_SUCCESS;
-}
-
-VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
-    DispatchMapStruct* dispMap = get_dispatch_info(device);
+void Screenshot::PreDestroyDevice(VkDevice device, const VkAllocationCallbacks* allocator) {
+    (void)allocator;
+    std::lock_guard<std::mutex> lock(globalLock);
     DeviceMapStruct* devMap = get_device_info(device);
-    assert(dispMap);
     assert(devMap);
-    VkuDeviceDispatchTable* pDisp = dispMap->device_dispatch_table;
-    pDisp->DestroyDevice(device, pAllocator);
 
-    {
-        std::unique_lock<std::mutex> lock(globalLock);
-
-        delete pDisp;
-        delete dispMap;
-        delete devMap;
-
-        deviceMap.erase(device);
-        dispatchMap.erase(device);
-    }
+    deviceMap.erase(device);
+    delete devMap;
 }
 
-static void addDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, VkQueue queue, DispatchMapStruct* dispMap) {
+static void addDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, VkQueue queue) {
     if (queue == VK_NULL_HANDLE) return;
 
     // Save the device queue in a map if we are taking screenshots.
@@ -1660,48 +1561,33 @@ static void addDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, VkQueue q
             deviceMap[device]->queueIndexMap.erase(queue);
         deviceMap[device]->queueIndexMap.emplace(queue, queueFamilyIndex);
     }
-
-    // queues are dispatchable objects.
-    // Create dispatchMap entry with this queue as its key.
-    // Copy the device dispatch table to the new dispatch table.
-    VkDevice que = static_cast<VkDevice>(static_cast<void*>(queue));
-    dispatchMap[que] = dispMap;
 }
 
 VKAPI_ATTR void VKAPI_CALL GetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue) {
-    DispatchMapStruct* dispMap = get_dispatch_info(device);
-    assert(dispMap);
-    VkuDeviceDispatchTable* pDisp = dispMap->device_dispatch_table;
-    pDisp->GetDeviceQueue(device, queueFamilyIndex, queueIndex, pQueue);
+    layersvt::DispatchDownstream<&VkuDeviceDispatchTable::GetDeviceQueue>(device, queueFamilyIndex, queueIndex, pQueue);
 
     if (pQueue) {
-        addDeviceQueue(device, queueFamilyIndex, *pQueue, dispMap);
+        addDeviceQueue(device, queueFamilyIndex, *pQueue);
     }
 }
 
 VKAPI_ATTR void VKAPI_CALL GetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* pQueueInfo, VkQueue* pQueue) {
     if (!pQueueInfo) return;
-    DispatchMapStruct* dispMap = get_dispatch_info(device);
-    assert(dispMap);
-    VkuDeviceDispatchTable* pDisp = dispMap->device_dispatch_table;
-    pDisp->GetDeviceQueue2(device, pQueueInfo, pQueue);
+    layersvt::DispatchDownstream<&VkuDeviceDispatchTable::GetDeviceQueue2>(device, pQueueInfo, pQueue);
 
     if (pQueue) {
-        addDeviceQueue(device, pQueueInfo->queueFamilyIndex, *pQueue, dispMap);
+        addDeviceQueue(device, pQueueInfo->queueFamilyIndex, *pQueue);
     }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo,
                                                   const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain) {
-    DispatchMapStruct* dispMap = get_dispatch_info(device);
-    assert(dispMap);
-    VkuDeviceDispatchTable* pDisp = dispMap->device_dispatch_table;
-
     // This layer does an image copy later on, and the copy command expects the
     // transfer src bit to be on.
     VkSwapchainCreateInfoKHR myCreateInfo = *pCreateInfo;
     myCreateInfo.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    VkResult result = pDisp->CreateSwapchainKHR(device, &myCreateInfo, pAllocator, pSwapchain);
+    VkResult result =
+        layersvt::DispatchDownstream<&VkuDeviceDispatchTable::CreateSwapchainKHR>(device, &myCreateInfo, pAllocator, pSwapchain);
     if (result != VK_SUCCESS) return result;
 
     PROFILE("screenshot.init");
@@ -1721,11 +1607,13 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapc
     swapchainMap[*pSwapchain].preTransform = pCreateInfo->preTransform;
 
     uint32_t surfaceCount;
-    VkResult getSwapchainImagesResult = pDisp->GetSwapchainImagesKHR(device, *pSwapchain, &surfaceCount, nullptr);
+    VkResult getSwapchainImagesResult =
+        layersvt::DispatchDownstream<&VkuDeviceDispatchTable::GetSwapchainImagesKHR>(device, *pSwapchain, &surfaceCount, nullptr);
     if (getSwapchainImagesResult != VK_SUCCESS) return result;
 
     std::vector<VkImage> swapchainImages(surfaceCount);
-    getSwapchainImagesResult = pDisp->GetSwapchainImagesKHR(device, *pSwapchain, &surfaceCount, swapchainImages.data());
+    getSwapchainImagesResult = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::GetSwapchainImagesKHR>(
+        device, *pSwapchain, &surfaceCount, swapchainImages.data());
     if (getSwapchainImagesResult != VK_SUCCESS) return result;
 
     swapchainMap[*pSwapchain].imageList.resize(surfaceCount);
@@ -1780,19 +1668,7 @@ VKAPI_ATTR void DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, c
         }
     }
 
-    DispatchMapStruct* dispMap = get_dispatch_info(device);
-    assert(dispMap);
-    VkuDeviceDispatchTable* pDisp = dispMap->device_dispatch_table;
-    pDisp->DestroySwapchainKHR(device, swapchain, pAllocator);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL GetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain, uint32_t* pCount,
-                                                     VkImage* pSwapchainImages) {
-    DispatchMapStruct* dispMap = get_dispatch_info(device);
-    assert(dispMap);
-    VkuDeviceDispatchTable* pDisp = dispMap->device_dispatch_table;
-    VkResult result = pDisp->GetSwapchainImagesKHR(device, swapchain, pCount, pSwapchainImages);
-    return result;
+    layersvt::DispatchDownstream<&VkuDeviceDispatchTable::DestroySwapchainKHR>(device, swapchain, pAllocator);
 }
 
 void screenshotWriterThreadFunc() {
@@ -1838,8 +1714,8 @@ void screenshotWriterThreadFunc() {
         {
             PROFILE("Waiting for GPU")
             while (fenceWaitResult == VK_TIMEOUT) {
-                fenceWaitResult =
-                    dataToSave->pTableDevice->WaitForFences(dataToSave->device, 1, &dataToSave->fence, VK_TRUE, UINT64_MAX);
+                fenceWaitResult = layersvt::DispatchDownstream<&VkuDeviceDispatchTable::WaitForFences>(
+                    dataToSave->device, 1, &dataToSave->fence, VK_TRUE, UINT64_MAX);
             }
         }
 
@@ -1950,221 +1826,55 @@ void onQueuePresentKHR(VkQueue queue, VkPresentInfoKHR& presentInfo) {
 VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     VkPresentInfoKHR presentInfo = *pPresentInfo;
     onQueuePresentKHR(queue, presentInfo);
-    DispatchMapStruct* dispMap = get_dispatch_info((VkDevice)queue);
-    VkuDeviceDispatchTable* pDisp = dispMap->device_dispatch_table;
-    assert(dispMap);
-    VkResult result = pDisp->QueuePresentKHR(queue, &presentInfo);
-    return result;
+    return layersvt::DispatchDownstream<&VkuDeviceDispatchTable::QueuePresentKHR>(queue, &presentInfo);
 }
 
-static const VkLayerProperties global_layer = {
-    "VK_LAYER_LUNARG_screenshot",  // layerName
-    VK_MAKE_VERSION(1, 0, 68),     // specVersion (clamped to final 1.0 spec version)
-    1,                             // implementationVersion
-    "Layer: screenshot",           // description
-};
+Screenshot::Screenshot() = default;
 
-VKAPI_ATTR VkResult VKAPI_CALL EnumerateInstanceLayerProperties(uint32_t* pCount, VkLayerProperties* pProperties) {
-    return util_GetLayerProperties(1, &global_layer, pCount, pProperties);
-}
+Screenshot::~Screenshot() { cleanupBeforeLayerDestroy(); }
 
-VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice, uint32_t* pCount,
-                                                              VkLayerProperties* pProperties) {
-    return util_GetLayerProperties(1, &global_layer, pCount, pProperties);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL EnumerateInstanceExtensionProperties(const char* pLayerName, uint32_t* pCount,
-                                                                    VkExtensionProperties* pProperties) {
-    if (pLayerName && !strcmp(pLayerName, global_layer.layerName)) return util_GetExtensionProperties(0, NULL, pCount, pProperties);
-
-    return VK_ERROR_LAYER_NOT_PRESENT;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice, const char* pLayerName,
-                                                                  uint32_t* pCount, VkExtensionProperties* pProperties) {
-    if (pLayerName && !strcmp(pLayerName, global_layer.layerName)) return util_GetExtensionProperties(0, NULL, pCount, pProperties);
-
-    assert(physicalDevice);
-
-    VkuInstanceDispatchTable* pTable = instance_dispatch_table(physicalDevice);
-    return pTable->EnumerateDeviceExtensionProperties(physicalDevice, pLayerName, pCount, pProperties);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL GetPhysicalDeviceToolPropertiesEXT(VkPhysicalDevice physicalDevice, uint32_t* pToolCount,
-                                                                  VkPhysicalDeviceToolPropertiesEXT* pToolProperties) {
-    static const VkPhysicalDeviceToolPropertiesEXT screenshot_layer_tool_props = {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TOOL_PROPERTIES_EXT,
-        nullptr,
-        "Screenshot Layer",
-        "1",
-        VK_TOOL_PURPOSE_PROFILING_BIT_EXT | VK_TOOL_PURPOSE_TRACING_BIT_EXT | VK_TOOL_PURPOSE_ADDITIONAL_FEATURES_BIT_EXT,
-        "The VK_LAYER_LUNARG_screenshot layer records frames to image files.",
-        "VK_LAYER_LUNARG_screenshot"};
-
-    auto original_pToolProperties = pToolProperties;
-    if (pToolProperties != nullptr) {
-        *pToolProperties = screenshot_layer_tool_props;
-        pToolProperties = ((*pToolCount > 1) ? &pToolProperties[1] : nullptr);
-        (*pToolCount)--;
-    }
-
-    VkuInstanceDispatchTable* pInstanceTable = instance_dispatch_table(physicalDevice);
-    VkResult result = pInstanceTable->GetPhysicalDeviceToolPropertiesEXT(physicalDevice, pToolCount, pToolProperties);
-
-    if (original_pToolProperties != nullptr) {
-        pToolProperties = original_pToolProperties;
-    }
-
-    (*pToolCount)++;
-
-    return result;
-}
-
-static PFN_vkVoidFunction intercept_core_instance_command(const char* name);
-
-static PFN_vkVoidFunction intercept_core_device_command(const char* name);
-
-static PFN_vkVoidFunction intercept_khr_swapchain_command(const char* name, VkDevice dev);
-
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice dev, const char* funcName) {
-    PFN_vkVoidFunction proc = intercept_core_device_command(funcName);
-    if (proc) return proc;
-
-    if (dev == NULL) {
-        return NULL;
-    }
-
-    proc = intercept_khr_swapchain_command(funcName, dev);
-    if (proc) return proc;
-
-    DispatchMapStruct* dispMap = get_dispatch_info(dev);
-    assert(dispMap);
-    VkuDeviceDispatchTable* pDisp = dispMap->device_dispatch_table;
-
-    if (pDisp->GetDeviceProcAddr == NULL) return NULL;
-    return pDisp->GetDeviceProcAddr(dev, funcName);
-}
-
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance, const char* funcName) {
-    PFN_vkVoidFunction proc = intercept_core_instance_command(funcName);
-    if (proc) return proc;
-
-    assert(instance);
-
-    proc = intercept_core_device_command(funcName);
-    if (!proc) proc = intercept_khr_swapchain_command(funcName, VK_NULL_HANDLE);
-    if (proc) return proc;
-
-    VkuInstanceDispatchTable* pTable = instance_dispatch_table(instance);
-    if (pTable->GetInstanceProcAddr == NULL) return NULL;
-    return pTable->GetInstanceProcAddr(instance, funcName);
-}
-
-static PFN_vkVoidFunction intercept_core_instance_command(const char* name) {
-    static const struct {
-        const char* name;
-        PFN_vkVoidFunction proc;
-    } core_instance_commands[] = {
-        {"vkGetInstanceProcAddr", reinterpret_cast<PFN_vkVoidFunction>(GetInstanceProcAddr)},
-        {"vkCreateInstance", reinterpret_cast<PFN_vkVoidFunction>(CreateInstance)},
-        {"vkDestroyInstance", reinterpret_cast<PFN_vkVoidFunction>(DestroyInstance)},
-        {"vkCreateDevice", reinterpret_cast<PFN_vkVoidFunction>(CreateDevice)},
-        {"vkEnumeratePhysicalDevices", reinterpret_cast<PFN_vkVoidFunction>(EnumeratePhysicalDevices)},
-        {"vkEnumeratePhysicalDeviceGroups", reinterpret_cast<PFN_vkVoidFunction>(EnumeratePhysicalDeviceGroups)},
-        {"vkEnumerateInstanceLayerProperties", reinterpret_cast<PFN_vkVoidFunction>(EnumerateInstanceLayerProperties)},
-        {"vkEnumerateDeviceLayerProperties", reinterpret_cast<PFN_vkVoidFunction>(EnumerateDeviceLayerProperties)},
-        {"vkEnumerateInstanceExtensionProperties", reinterpret_cast<PFN_vkVoidFunction>(EnumerateInstanceExtensionProperties)},
-        {"vkEnumerateDeviceExtensionProperties", reinterpret_cast<PFN_vkVoidFunction>(EnumerateDeviceExtensionProperties)},
-        {"vkGetPhysicalDeviceToolPropertiesEXT", reinterpret_cast<PFN_vkVoidFunction>(GetPhysicalDeviceToolPropertiesEXT)}};
-
-    for (size_t i = 0; i < ARRAY_SIZE(core_instance_commands); i++) {
-        if (!strcmp(core_instance_commands[i].name, name)) return core_instance_commands[i].proc;
-    }
-
-    return nullptr;
-}
-
-static PFN_vkVoidFunction intercept_core_device_command(const char* name) {
-    static const struct {
-        const char* name;
-        PFN_vkVoidFunction proc;
-    } core_device_commands[] = {
-        {"vkGetDeviceProcAddr", reinterpret_cast<PFN_vkVoidFunction>(GetDeviceProcAddr)},
-        {"vkGetDeviceQueue", reinterpret_cast<PFN_vkVoidFunction>(GetDeviceQueue)},
-        {"vkGetDeviceQueue2", reinterpret_cast<PFN_vkVoidFunction>(GetDeviceQueue2)},
-        {"vkDestroyDevice", reinterpret_cast<PFN_vkVoidFunction>(DestroyDevice)},
+const layersvt::LayerManifest* Screenshot::GetLayerManifest() const {
+    static const layersvt::LayerManifest manifest{
+        .layer_name = "VK_LAYER_LUNARG_screenshot",
+        .description = "Layer: screenshot",
+        .spec_version = VK_MAKE_VERSION(1, 0, 68),
+        .implementation_version = 1,
+        .instance_extensions = {},
+        .device_extensions = {},
+        .tool_properties =
+            VkPhysicalDeviceToolPropertiesEXT{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TOOL_PROPERTIES_EXT,
+                nullptr,
+                "Screenshot Layer",
+                "1",
+                VK_TOOL_PURPOSE_PROFILING_BIT_EXT | VK_TOOL_PURPOSE_TRACING_BIT_EXT | VK_TOOL_PURPOSE_ADDITIONAL_FEATURES_BIT_EXT,
+                "The VK_LAYER_LUNARG_screenshot layer records frames to image files.",
+                "VK_LAYER_LUNARG_screenshot",
+            },
     };
-
-    for (size_t i = 0; i < ARRAY_SIZE(core_device_commands); i++) {
-        if (!strcmp(core_device_commands[i].name, name)) return core_device_commands[i].proc;
-    }
-
-    return nullptr;
+    return &manifest;
 }
 
-static PFN_vkVoidFunction intercept_khr_swapchain_command(const char* name, VkDevice dev) {
-    static const struct {
-        const char* name;
-        PFN_vkVoidFunction proc;
-    } khr_swapchain_commands[] = {
-        {"vkCreateSwapchainKHR", reinterpret_cast<PFN_vkVoidFunction>(CreateSwapchainKHR)},
-        {"vkDestroySwapchainKHR", reinterpret_cast<PFN_vkVoidFunction>(DestroySwapchainKHR)},
-        {"vkQueuePresentKHR", reinterpret_cast<PFN_vkVoidFunction>(QueuePresentKHR)},
-    };
+PFN_vkVoidFunction Screenshot::GetLayerDeviceCommand(VkDevice device, const char* name) {
+    assert(name != nullptr);
 
-    if (dev) {
-        DeviceMapStruct* devMap = get_device_info(dev);
-        if (!devMap->wsi_enabled) return nullptr;
+    if (strcmp(name, "vkGetDeviceQueue") == 0) return reinterpret_cast<PFN_vkVoidFunction>(GetDeviceQueue);
+    if (strcmp(name, "vkGetDeviceQueue2") == 0) return reinterpret_cast<PFN_vkVoidFunction>(GetDeviceQueue2);
+
+    PFN_vkVoidFunction swapchain_command = nullptr;
+    if (strcmp(name, "vkCreateSwapchainKHR") == 0) {
+        swapchain_command = reinterpret_cast<PFN_vkVoidFunction>(CreateSwapchainKHR);
+    } else if (strcmp(name, "vkDestroySwapchainKHR") == 0) {
+        swapchain_command = reinterpret_cast<PFN_vkVoidFunction>(DestroySwapchainKHR);
+    } else if (strcmp(name, "vkQueuePresentKHR") == 0) {
+        swapchain_command = reinterpret_cast<PFN_vkVoidFunction>(QueuePresentKHR);
     }
-
-    for (size_t i = 0; i < ARRAY_SIZE(khr_swapchain_commands); i++) {
-        if (!strcmp(khr_swapchain_commands[i].name, name)) return khr_swapchain_commands[i].proc;
+    if (swapchain_command != nullptr && device != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lock(globalLock);
+        DeviceMapStruct* devMap = get_device_info(device);
+        if (devMap == nullptr || !devMap->wsi_enabled) return nullptr;
     }
-
-    return nullptr;
+    return swapchain_command;
 }
 
 }  // namespace screenshot
-
-#if defined(__GNUC__) && __GNUC__ >= 4
-#define EXPORT_FUNCTION __attribute__((visibility("default")))
-#elif defined(__SUNPRO_C) && (__SUNPRO_C >= 0x590)
-#define EXPORT_FUNCTION __attribute__((visibility("default")))
-#else
-#define EXPORT_FUNCTION
-#endif
-
-// loader-layer interface v0, just wrappers since there is only a layer
-
-EXPORT_FUNCTION VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_t* pCount,
-                                                                                  VkLayerProperties* pProperties) {
-    return screenshot::EnumerateInstanceLayerProperties(pCount, pProperties);
-}
-
-EXPORT_FUNCTION VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice, uint32_t* pCount,
-                                                                                VkLayerProperties* pProperties) {
-    // the layer command handles VK_NULL_HANDLE just fine internally
-    assert(physicalDevice == VK_NULL_HANDLE);
-    return screenshot::EnumerateDeviceLayerProperties(VK_NULL_HANDLE, pCount, pProperties);
-}
-
-EXPORT_FUNCTION VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char* pLayerName, uint32_t* pCount,
-                                                                                      VkExtensionProperties* pProperties) {
-    return screenshot::EnumerateInstanceExtensionProperties(pLayerName, pCount, pProperties);
-}
-
-EXPORT_FUNCTION VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
-                                                                                    const char* pLayerName, uint32_t* pCount,
-                                                                                    VkExtensionProperties* pProperties) {
-    // the layer command handles VK_NULL_HANDLE just fine internally
-    assert(physicalDevice == VK_NULL_HANDLE);
-    return screenshot::EnumerateDeviceExtensionProperties(VK_NULL_HANDLE, pLayerName, pCount, pProperties);
-}
-
-EXPORT_FUNCTION VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice dev, const char* funcName) {
-    return screenshot::GetDeviceProcAddr(dev, funcName);
-}
-
-EXPORT_FUNCTION VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* funcName) {
-    return screenshot::GetInstanceProcAddr(instance, funcName);
-}

@@ -114,17 +114,25 @@ if(BUILD_SCREENSHOT)
     add_library(VkLayer_screenshot MODULE)
     set_target_properties(VkLayer_screenshot PROPERTIES FOLDER "layers/screenshot")
     target_sources(VkLayer_screenshot PRIVATE
+        $<TARGET_OBJECTS:layersvt_entrypoints>
+        screenshot/screenshot.h
+        screenshot/screenshot_instance.cpp
         screenshot/screenshot.cpp
         screenshot/screenshot_parsing.cpp
         screenshot/screenshot_parsing.h
         perfetto/perfetto.cc
         screenshot/screenshot_perfetto.cpp
-        vk_layer_table.cpp
-        vk_layer_table.h
         screenshot/screenshot_layer.md
-        common/layer_keep_alive.cpp
         screenshot/json/VkLayer_screenshot.json.in
     )
+
+    target_include_directories(VkLayer_screenshot PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/screenshot
+        ${CMAKE_CURRENT_BINARY_DIR}
+    )
+
+    target_link_libraries(VkLayer_screenshot PRIVATE layersvt_common)
 endif()
 
 if(BUILD_CPUTIMING)
