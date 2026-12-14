@@ -45,10 +45,6 @@
 #include <vulkan/vk_enum_string_helper.h>
 #include <string_view>
 
-#if defined(_WIN32) && !defined(NDEBUG)
-#include <crtdbg.h>
-#endif
-
 #if defined(__ANDROID__) || defined(__linux__)
 #include <pthread.h>
 #include <string.h>
@@ -107,17 +103,15 @@ struct ImageMapStruct {
 static unordered_map<VkImage, ImageMapStruct> imageMap;
 
 // unordered map: associates a device with per device info -
-//   wsi capability
 //   set of queues created for this device
 //   queue to queueFamilyIndex map
 //   physical device
 struct DeviceMapStruct {
-    bool wsi_enabled;
     set<VkQueue> queues;
     unordered_map<VkQueue, uint32_t> queueIndexMap;
     VkPhysicalDevice physicalDevice;
 };
-static unordered_map<VkDevice, DeviceMapStruct*> deviceMap;
+static unordered_map<VkDevice, std::unique_ptr<DeviceMapStruct>> deviceMap;
 
 class Settings {
    public:
@@ -405,12 +399,13 @@ static bool memory_type_from_properties(VkPhysicalDeviceMemoryProperties* memory
     return false;
 }
 
+// Caller must hold globalLock for the lifetime of the returned pointer.
 static DeviceMapStruct* get_device_info(VkDevice dev) {
     auto it = deviceMap.find(dev);
     if (it == deviceMap.end())
         return NULL;
     else
-        return it->second;
+        return it->second.get();
 }
 
 void screenshotWriterThreadFunc();
@@ -421,13 +416,14 @@ void startScreenshotThread() {
     screenshotWriterThread = std::thread(screenshotWriterThreadFunc);
 }
 
-static void init_screenshot(const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator) {
+static void init_screenshot(const VkInstanceCreateInfo* pCreateInfo) {
     std::lock_guard<std::mutex> lg(globalLock);
-    VkuLayerSettingSet layerSettingSet;
-    vkuCreateLayerSettingSet("VK_LAYER_LUNARG_screenshot", vkuFindLayerSettingsCreateInfo(pCreateInfo), pAllocator, nullptr,
+    VkuLayerSettingSet layerSettingSet = VK_NULL_HANDLE;
+    vkuCreateLayerSettingSet("VK_LAYER_LUNARG_screenshot", vkuFindLayerSettingsCreateInfo(pCreateInfo), nullptr, nullptr,
                              &layerSettingSet);
 
     settings.init(layerSettingSet);
+    vkuDestroyLayerSettingSet(layerSettingSet, nullptr);
 
     if (settings.writerType == Settings::WriterType::PERFETTO) {
         screenshotWriter = std::make_unique<PerfettoScreenshotWriter>();
@@ -438,7 +434,7 @@ static void init_screenshot(const VkInstanceCreateInfo* pCreateInfo, const VkAll
     // Init global layer setting set with pFirstCreateInfo as nullptr.
     // We are checking for settings changes at runtime and pFirstCreateInfo is const.
     // And LayerSettingSet with pFirstCreateInfo can be used only in the scope of CreateInstance.
-    vkuCreateLayerSettingSet("VK_LAYER_LUNARG_screenshot", /* pFirstCreateInfo=*/nullptr, pAllocator, nullptr,
+    vkuCreateLayerSettingSet("VK_LAYER_LUNARG_screenshot", /* pFirstCreateInfo=*/nullptr, nullptr, nullptr,
                              &globalLayerSettingSet);
     screenshotWriter->controlPause();
 
@@ -467,7 +463,7 @@ static void shutdown_screenshot() {
 VkQueue getQueueForScreenshot(VkDevice device) {
     // Find a queue that we can use for taking a screenshot
     VkQueue queue = VK_NULL_HANDLE;
-    uint32_t count;
+    uint32_t count = 0;
     VkBool32 graphicsCapable = VK_FALSE;
     VkBool32 presentCapable = VK_FALSE;
     DeviceMapStruct* devMap = get_device_info(device);
@@ -946,7 +942,12 @@ bool prepareScreenshotData(ScreenshotQueueData& data, VkImage image1) {
     // Collect object info from maps.  This info is generally recorded
     // by the other functions hooked in this layer.
     VkDevice device = imageMap[image1].device;
-    VkPhysicalDevice physicalDevice = deviceMap[device]->physicalDevice;
+    DeviceMapStruct* devMap = get_device_info(device);
+    if (NULL == devMap) {
+        assert(0);
+        return false;
+    }
+    VkPhysicalDevice physicalDevice = devMap->physicalDevice;
     VkQueue queue = getQueueForScreenshot(device);
     if (!queue) {
 #ifdef ANDROID
@@ -1486,65 +1487,48 @@ static void writeScreenshot(ScreenshotQueueData& data) {
     }
 }
 
-void Screenshot::PreCreateInstance(VkInstanceCreateInfo* create_info, const VkAllocationCallbacks* allocator) {
-    (void)create_info;
-    (void)allocator;
-#if defined(_WIN32) && defined(_CRTDBG_MODE_FILE)
-#if !defined(NDEBUG)
-    _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
-    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
-#endif
-    // Avoid "Abort, Retry, Ignore" dialog boxes
-    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
-    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
-    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
-#endif
-}
-
 void Screenshot::PostCreateInstance(VkInstance instance, const VkInstanceCreateInfo* create_info,
                                     const VkAllocationCallbacks* allocator) {
     (void)instance;
-    init_screenshot(create_info, allocator);
+    (void)allocator;
+    init_screenshot(create_info);
 }
 
 void Screenshot::PreDestroyInstance(VkInstance instance, const VkAllocationCallbacks* allocator) {
     (void)instance;
+    (void)allocator;
     // TODO: screenshot doesn't support multiple instances at the same time. The writer thread and
     // globalLayerSettingSet are process-wide, so destroying any instance stops capture for all of them.
     shutdown_screenshot();
 
     {
         std::lock_guard<std::mutex> lg(globalLock);
-        vkuDestroyLayerSettingSet(globalLayerSettingSet, allocator);
-        globalLayerSettingSet = VK_NULL_HANDLE;
+        // Match PostCreateInstance's default-allocator creation so a custom DestroyInstance allocator cannot mismatch.
+        if (globalLayerSettingSet != VK_NULL_HANDLE) {
+            vkuDestroyLayerSettingSet(globalLayerSettingSet, nullptr);
+            globalLayerSettingSet = VK_NULL_HANDLE;
+        }
     }
 }
 
 void Screenshot::PostCreateDevice(VkDevice device, VkPhysicalDevice physical_device, const VkDeviceCreateInfo* create_info,
                                   const VkAllocationCallbacks* allocator) {
+    (void)create_info;
     (void)allocator;
     std::lock_guard<std::mutex> lock(globalLock);
     assert(deviceMap.find(device) == deviceMap.end());
-    DeviceMapStruct* deviceMapElem = new DeviceMapStruct;
-    deviceMap[device] = deviceMapElem;
-    deviceMapElem->wsi_enabled = false;
-    for (uint32_t i = 0; i < create_info->enabledExtensionCount; i++) {
-        if (strcmp(create_info->ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0)
-            deviceMapElem->wsi_enabled = true;
-    }
-    // Create a mapping from a device to a physicalDevice
+    auto deviceMapElem = std::make_unique<DeviceMapStruct>();
     deviceMapElem->physicalDevice = physical_device;
+    deviceMap[device] = std::move(deviceMapElem);
 }
 
 void Screenshot::PreDestroyDevice(VkDevice device, const VkAllocationCallbacks* allocator) {
     (void)allocator;
+    assert(device != VK_NULL_HANDLE);
     std::lock_guard<std::mutex> lock(globalLock);
-    DeviceMapStruct* devMap = get_device_info(device);
-    assert(devMap);
-
-    deviceMap.erase(device);
-    delete devMap;
+    const size_t erased = deviceMap.erase(device);
+    assert(erased == 1);
+    (void)erased;
 }
 
 static void addDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, VkQueue queue) {
@@ -1855,26 +1839,17 @@ const layersvt::LayerManifest* Screenshot::GetLayerManifest() const {
     return &manifest;
 }
 
-PFN_vkVoidFunction Screenshot::GetLayerDeviceCommand(VkDevice device, const char* name) {
+PFN_vkVoidFunction Screenshot::GetLayerDeviceCommand(VkDevice /*device*/, const char* name) {
     assert(name != nullptr);
 
+    // LayerBase::GetInstanceProcAddr and LayerBase::GetDeviceProcAddr centrally gate all returned
+    // hooks on downstream support for non-null handles.
     if (strcmp(name, "vkGetDeviceQueue") == 0) return reinterpret_cast<PFN_vkVoidFunction>(GetDeviceQueue);
     if (strcmp(name, "vkGetDeviceQueue2") == 0) return reinterpret_cast<PFN_vkVoidFunction>(GetDeviceQueue2);
-
-    PFN_vkVoidFunction swapchain_command = nullptr;
-    if (strcmp(name, "vkCreateSwapchainKHR") == 0) {
-        swapchain_command = reinterpret_cast<PFN_vkVoidFunction>(CreateSwapchainKHR);
-    } else if (strcmp(name, "vkDestroySwapchainKHR") == 0) {
-        swapchain_command = reinterpret_cast<PFN_vkVoidFunction>(DestroySwapchainKHR);
-    } else if (strcmp(name, "vkQueuePresentKHR") == 0) {
-        swapchain_command = reinterpret_cast<PFN_vkVoidFunction>(QueuePresentKHR);
-    }
-    if (swapchain_command != nullptr && device != VK_NULL_HANDLE) {
-        std::lock_guard<std::mutex> lock(globalLock);
-        DeviceMapStruct* devMap = get_device_info(device);
-        if (devMap == nullptr || !devMap->wsi_enabled) return nullptr;
-    }
-    return swapchain_command;
+    if (strcmp(name, "vkCreateSwapchainKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CreateSwapchainKHR);
+    if (strcmp(name, "vkDestroySwapchainKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(DestroySwapchainKHR);
+    if (strcmp(name, "vkQueuePresentKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(QueuePresentKHR);
+    return nullptr;
 }
 
 }  // namespace screenshot

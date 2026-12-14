@@ -32,7 +32,6 @@ class Screenshot : public layersvt::LayerBase {
    protected:
     const layersvt::LayerManifest* GetLayerManifest() const override;
 
-    void PreCreateInstance(VkInstanceCreateInfo* create_info, const VkAllocationCallbacks* allocator) override;
     void PostCreateInstance(VkInstance instance, const VkInstanceCreateInfo* create_info,
                             const VkAllocationCallbacks* allocator) override;
     void PreDestroyInstance(VkInstance instance, const VkAllocationCallbacks* allocator) override;
