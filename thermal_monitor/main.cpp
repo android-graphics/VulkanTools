@@ -18,21 +18,28 @@
 #include <android/log.h>
 #include <android/thermal.h>
 #include <poll.h>
+#include <sys/wait.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "perfetto/perfetto.h"
 
 PERFETTO_DEFINE_CATEGORIES(
-    perfetto::Category(apa::thermal::ThermalConstants::kTrackEventCategory).SetDescription("Framework thermal status and headroom"));
+    perfetto::Category(apa::thermal::ThermalConstants::kTrackEventCategory).SetDescription("Framework thermal status and headroom"),
+    perfetto::Category(apa::thermal::ThermalConstants::kZoneTrackEventCategory)
+        .SetDescription("Fallback per-zone thermal sensor temperatures"));
 
 PERFETTO_TRACK_EVENT_STATIC_STORAGE();
 
@@ -98,7 +105,38 @@ class NdkThermalSource final : public ThermalSource {
         return result;
     }
 
+    std::vector<ThermalZoneReading> ThermalZones() override {
+        if (auto hal_zones = ReadDumpsysThermalService(); !hal_zones.empty()) {
+            return hal_zones;
+        }
+        return ReadSysfsThermalZones();
+    }
+
    private:
+    static std::vector<ThermalZoneReading> ReadDumpsysThermalService() {
+        FILE* pipe = popen("/system/bin/dumpsys thermalservice 2>/dev/null", "r");
+        if (pipe == nullptr) {
+            return {};
+        }
+        constexpr size_t kMaxOutputBytes = 256 * 1024;
+        std::string output;
+        std::array<char, 4096> buffer{};
+        while (true) {
+            const size_t n = std::fread(buffer.data(), 1, buffer.size(), pipe);
+            if (n == 0) {
+                break;
+            }
+            if (output.size() < kMaxOutputBytes) {
+                output.append(buffer.data(), std::min(n, kMaxOutputBytes - output.size()));
+            }
+        }
+        const int status = pclose(pipe);
+        if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || output.empty()) {
+            return {};
+        }
+        return ParseDumpsysThermalServiceOutput(output);
+    }
+
     AThermalManager* manager_ = nullptr;
 };
 
@@ -128,6 +166,11 @@ void EmitCounter(const char* name, double value) {
     // literals, so they outlive the track.
     TRACE_COUNTER(ThermalConstants::kTrackEventCategory, perfetto::CounterTrack(perfetto::StaticString{name}, perfetto::Track()),
                   value);
+}
+
+void EmitZoneCounter(std::string_view name, double value) {
+    TRACE_COUNTER(ThermalConstants::kZoneTrackEventCategory,
+                  perfetto::CounterTrack::Global(perfetto::DynamicString{name.data(), name.size()}, "C"), value);
 }
 
 volatile std::sig_atomic_t g_stop_requested = 0;
@@ -209,13 +252,18 @@ int main(int argc, char** argv) {
     perfetto::Tracing::Initialize(args);
     perfetto::TrackEvent::Register();
 
-    ThermalCollector collector(source, EmitCounter, options.forecast_seconds);
+    ThermalCollector collector(source, EmitCounter, options.forecast_seconds, EmitZoneCounter);
     ThresholdSessionObserver observer(collector);
     // OnStart() only reports sessions that start after the observer is added.
     collector.EmitThresholds();
 
     while (!g_stop_requested) {
-        collector.Sample();
+        if (TRACE_EVENT_CATEGORY_ENABLED(ThermalConstants::kTrackEventCategory)) {
+            collector.Sample();
+        }
+        if (TRACE_EVENT_CATEGORY_ENABLED(ThermalConstants::kZoneTrackEventCategory)) {
+            collector.SampleZones();
+        }
         if (g_stop_requested) {
             break;
         }

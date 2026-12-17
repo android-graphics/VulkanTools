@@ -17,10 +17,14 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -32,8 +36,9 @@ using CounterSample = std::pair<std::string, double>;
 class FakeThermalSource final : public ThermalSource {
    public:
     FakeThermalSource(std::optional<AThermalStatus> status, std::optional<float> headroom,
-                      std::optional<float> forecast = std::nullopt, std::map<AThermalStatus, float> thresholds = {})
-        : status_(status), headroom_(headroom), forecast_(forecast), thresholds_(std::move(thresholds)) {}
+                      std::optional<float> forecast = std::nullopt, std::map<AThermalStatus, float> thresholds = {},
+                      std::vector<ThermalZoneReading> zones = {})
+        : status_(status), headroom_(headroom), forecast_(forecast), thresholds_(std::move(thresholds)), zones_(std::move(zones)) {}
 
     std::optional<AThermalStatus> CurrentThermalStatus() override { return status_; }
 
@@ -47,6 +52,8 @@ class FakeThermalSource final : public ThermalSource {
         return thresholds_;
     }
 
+    std::vector<ThermalZoneReading> ThermalZones() override { return zones_; }
+
     int ThresholdsReadCount() const { return thresholds_read_count_; }
 
     const std::vector<int>& HeadroomQueries() const { return headroom_queries_; }
@@ -56,6 +63,7 @@ class FakeThermalSource final : public ThermalSource {
     std::optional<float> headroom_;
     std::optional<float> forecast_;
     std::map<AThermalStatus, float> thresholds_;
+    std::vector<ThermalZoneReading> zones_;
     int thresholds_read_count_ = 0;
     std::vector<int> headroom_queries_;
 };
@@ -274,6 +282,144 @@ TEST_F(ThermalCollectorTest, ReadsThresholdsOnceAndEmitsTheValidOnes) {
         {"sherlock.thermal.headroom.threshold.moderate", 0.933f},
     };
     EXPECT_EQ(emitted_, expected);
+}
+
+TEST_F(ThermalCollectorTest, SanitizeTemperatureRejectsSentinelsAndNonFinite) {
+    EXPECT_EQ(SanitizeTemperatureCelsius(38.5), std::optional<double>(38.5));
+    EXPECT_EQ(SanitizeTemperatureCelsius(0.0), std::optional<double>(0.0));
+    EXPECT_EQ(SanitizeTemperatureCelsius(-3.4028235e38), std::nullopt);
+    EXPECT_EQ(SanitizeTemperatureCelsius(-2888.0), std::nullopt);
+    EXPECT_EQ(SanitizeTemperatureCelsius(-274.0), std::nullopt);
+    EXPECT_EQ(SanitizeTemperatureCelsius(1500.0), std::nullopt);
+    EXPECT_EQ(SanitizeTemperatureCelsius(std::numeric_limits<double>::quiet_NaN()), std::nullopt);
+    EXPECT_EQ(SanitizeTemperatureCelsius(std::numeric_limits<double>::infinity()), std::nullopt);
+}
+
+TEST_F(ThermalCollectorTest, ParsesLiveHalTemperaturesAndIgnoresStaleCacheAndSentinels) {
+    const std::string dumpsys_output = R"(IsStatusOverride: false
+Thermal Status: 0
+Cached temperatures:
+	Temperature{mValue=79.0, mType=0, mName=LITTLE, mStatus=0}
+	Temperature{mValue=82.00001, mType=0, mName=BIG, mStatus=0}
+HAL Ready: true
+HAL connection:
+	ThermalHAL AIDL 3  connected: yes
+Current temperatures from HAL:
+	Temperature{mValue=29.000002, mType=0, mName=LITTLE, mStatus=0}
+	Temperature{mValue=-3.4028235E38, mType=1, mName=GPU, mStatus=0}
+	Temperature{mValue=-2888.0, mType=-1, mName=USB-MINUS-CHARGING, mStatus=0}
+	Temperature{mValue=24.281633, mType=3, mName=VIRTUAL-SKIN, mStatus=0}
+	Temperature{mValue=29.000002, mType=0, mName=LITTLE, mStatus=0}
+	Temperature{mOther_mName=WRONG, mName=SKIN-BOUNDARY, mValue=33.5, mStatus=0}
+Current cooling devices from HAL:
+	CoolingDevice{mValue=0, mType=0, mName=cpufreq, mStatus=0}
+)";
+
+    const std::vector<ThermalZoneReading> expected = {
+        {"LITTLE", 29.000002},
+        {"VIRTUAL-SKIN", 24.281633},
+        {"SKIN-BOUNDARY", 33.5},
+    };
+    EXPECT_EQ(ParseDumpsysThermalServiceOutput(dumpsys_output), expected);
+}
+
+TEST_F(ThermalCollectorTest, FallsBackToCachedTemperaturesOnlyWhenHalSectionIsAbsent) {
+    const std::string dumpsys_output = R"(Thermal Status: 0
+Cached temperatures:
+	Temperature{mValue=36.5, mType=3, mName=skin, mStatus=0}
+HAL Ready: false
+)";
+    EXPECT_EQ(ParseDumpsysThermalServiceOutput(dumpsys_output), (std::vector<ThermalZoneReading>{{"skin", 36.5}}));
+
+    const std::string empty_hal_section = R"(Cached temperatures:
+	Temperature{mValue=79.0, mType=0, mName=LITTLE, mStatus=0}
+Current temperatures from HAL:
+HAL Ready: true
+)";
+    EXPECT_TRUE(ParseDumpsysThermalServiceOutput(empty_hal_section).empty());
+}
+
+namespace {
+struct ScopedTempDir {
+    std::filesystem::path path;
+    explicit ScopedTempDir(std::string_view prefix)
+        : path(std::filesystem::temp_directory_path() /
+               (std::string(prefix) + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {
+        std::filesystem::create_directories(path);
+    }
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+}  // namespace
+
+TEST_F(ThermalCollectorTest, ReadsSysfsThermalZonesAndSkipsSentinels) {
+    ScopedTempDir temp_dir("thermal_sysfs_test_");
+    std::filesystem::create_directories(temp_dir.path / "thermal_zone0");
+    std::filesystem::create_directories(temp_dir.path / "thermal_zone1");
+    std::filesystem::create_directories(temp_dir.path / "thermal_zone2");
+    std::filesystem::create_directories(temp_dir.path / "thermal_zone10");
+
+    auto write_file = [](const std::filesystem::path& path, std::string_view content) {
+        std::ofstream out(path);
+        out << content;
+    };
+    write_file(temp_dir.path / "thermal_zone0" / "type", "BIG\n");
+    write_file(temp_dir.path / "thermal_zone0" / "temp", "45123\n");
+    write_file(temp_dir.path / "thermal_zone1" / "type", "GPU\n");
+    write_file(temp_dir.path / "thermal_zone1" / "temp", "-274000\n");
+    write_file(temp_dir.path / "thermal_zone2" / "type", "skin\n");
+    write_file(temp_dir.path / "thermal_zone2" / "temp", "31000\n");
+    // thermal_zone10 shares type "skin" and should lose to thermal_zone2 under numeric sorting.
+    write_file(temp_dir.path / "thermal_zone10" / "type", "skin\n");
+    write_file(temp_dir.path / "thermal_zone10" / "temp", "99000\n");
+    // Regular file named thermal_zone99 should be skipped safely.
+    write_file(temp_dir.path / "thermal_zone99", "not_a_dir\n");
+
+    const auto zones = ReadSysfsThermalZones(temp_dir.path.string().c_str());
+
+    EXPECT_EQ(zones, (std::vector<ThermalZoneReading>{{"BIG", 45.123}, {"skin", 31.0}}));
+    EXPECT_TRUE(ReadSysfsThermalZones((temp_dir.path / "does_not_exist").string().c_str()).empty());
+}
+
+TEST_F(ThermalCollectorTest, SampleZonesEmitsPrefixedValidCounters) {
+    FakeThermalSource source(
+        /*status=*/ATHERMAL_STATUS_NONE,
+        /*headroom=*/0.5f,
+        /*forecast=*/std::nullopt,
+        /*thresholds=*/{},
+        /*zones=*/{{"LITTLE", 31.25}, {"GPU", -3.4028235e38}, {"VIRTUAL-SKIN", 28.5}});
+
+    std::vector<CounterSample> zone_emitted;
+    ThermalCollector collector(source, emitter_, 0, [&zone_emitted](std::string_view name, double value) {
+        zone_emitted.emplace_back(std::string(name), value);
+    });
+
+    collector.SampleZones();
+
+    const std::vector<CounterSample> expected = {
+        {"sherlock.thermal.zone.LITTLE", 31.25},
+        {"sherlock.thermal.zone.VIRTUAL-SKIN", 28.5},
+    };
+    EXPECT_EQ(zone_emitted, expected);
+}
+
+TEST_F(ThermalCollectorTest, SampleZonesWithEmptyZonesEmitsNothing) {
+    FakeThermalSource source(
+        /*status=*/ATHERMAL_STATUS_NONE,
+        /*headroom=*/0.5f,
+        /*forecast=*/std::nullopt,
+        /*thresholds=*/{},
+        /*zones=*/{});
+
+    std::vector<CounterSample> zone_emitted;
+    ThermalCollector collector(source, emitter_, 0, [&zone_emitted](std::string_view name, double value) {
+        zone_emitted.emplace_back(std::string(name), value);
+    });
+
+    collector.SampleZones();
+    EXPECT_TRUE(zone_emitted.empty());
 }
 
 }  // namespace
