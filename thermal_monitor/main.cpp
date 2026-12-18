@@ -29,7 +29,7 @@
 #include <optional>
 #include <string_view>
 
-#include "perfetto/perfetto.h"
+#include "perfetto/perfetto_sdk.h"
 
 PERFETTO_DEFINE_CATEGORIES(
     perfetto::Category(apa::thermal::ThermalConstants::kTrackEventCategory).SetDescription("Framework thermal status and headroom"));

@@ -268,10 +268,16 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCa
     destroy_device_dispatch_table(key);
 }
 
-// Fallback memory allocation tracking used when driver callback is unavailable.
+// Records the allocation under the handle returned to the application with its memory property
+// flags: from the driver's VK_EXT_device_memory_report callback when it is active, and directly
+// otherwise.
 VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                                                 const VkAllocationCallbacks* pAllocator, VkDeviceMemory* pMemory) {
     PFN_vkAllocateMemory fpAllocateMemory = (PFN_vkAllocateMemory)device_dispatch_table(device)->AllocateMemory;
+    // Holds back the VK_EXT_device_memory_report callback the driver delivers from within this call,
+    // so OnAllocateMemory can record it under the handle returned here, which differs from the
+    // driver's when a layer below wraps handles.
+    DeviceMemoryReport::ScopedAllocateMemoryCall allocate_call;
     VkResult result = fpAllocateMemory(device, pAllocateInfo, pAllocator, pMemory);
     if (result == VK_SUCCESS && pAllocateInfo != nullptr && pMemory != nullptr && *pMemory != VK_NULL_HANDLE) {
         DeviceMemoryReport::Get().OnAllocateMemory(device, *pMemory, pAllocateInfo->allocationSize, pAllocateInfo->memoryTypeIndex);

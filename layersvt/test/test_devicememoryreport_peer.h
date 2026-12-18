@@ -47,6 +47,18 @@ class DeviceMemoryReportTestPeer {
         return it->second;
     }
 
+    // Returns the handle an application allocation reported under @p reported_handle is keyed by,
+    // if the reported handle is remembered.
+    static std::optional<uint64_t> FindAppHandleForReportedHandle(uint64_t reported_handle) {
+        auto& report = DeviceMemoryReport::Get();
+        std::lock_guard<std::mutex> lock(report.state_mutex_);
+        auto it = report.app_memory_handles_by_reported_handle_.find(reported_handle);
+        if (it == report.app_memory_handles_by_reported_handle_.end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
    private:
     static std::optional<DeviceMemoryReport::MemoryAllocation> FindAllocationByKey(const DeviceMemoryReport::AllocationKey& key) {
         auto& report = DeviceMemoryReport::Get();

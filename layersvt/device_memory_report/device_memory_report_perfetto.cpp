@@ -15,11 +15,8 @@
 
 #include "device_memory_report_perfetto.h"
 #include "device_memory_report.h"
-#include <array>
 #include <atomic>
-#include <map>
 #include <mutex>
-#include <string>
 #include <string_view>
 #include <utility>
 
@@ -48,13 +45,15 @@ VulkanMemoryEventHook& EventHook() {
     return hook;
 }
 
+// Interning id of the "object_type" annotation key, the only string the events refer to.
+constexpr uint64_t kObjectTypeKeyIid = 1;
+
 // Per-sequence interning state. Perfetto destroys and recreates it whenever the incremental state
 // is cleared (e.g. every TraceConfig.incremental_state_config.clear_period_ms).
 struct VulkanMemoryTrackerIncrementalState {
     bool was_cleared = true;
-    uint64_t next_iid = 1;
-    // Keys and string values share one iid space, as in InternedData.vulkan_memory_keys.
-    std::map<std::string, uint64_t, std::less<>> iids;
+    // Whether "object_type" has been interned on this sequence as kObjectTypeKeyIid.
+    bool object_type_key_interned = false;
 };
 
 // Per-sequence state that survives incremental state clears: the instance's config and the
@@ -117,30 +116,13 @@ void WriteVulkanMemoryEvent(VulkanMemoryTrackerDataSource::TraceContext& ctx, co
 
     VulkanMemoryTrackerIncrementalState& state = *ctx.GetIncrementalState();
 
-    // Intern every string the event refers to before starting the packet, so that the definitions
-    // of strings new to this sequence go into the same packet's interned_data.
-    struct NewString {
-        uint64_t iid;
-        std::string_view str;
-    };
-    std::array<NewString, 5> new_strings;
-    size_t new_string_count = 0;
-    auto intern = [&](std::string_view str) {
-        auto it = state.iids.find(str);
-        if (it != state.iids.end()) return it->second;
-        const uint64_t iid = state.next_iid++;
-        state.iids.emplace(std::string(str), iid);
-        new_strings[new_string_count++] = {iid, str};
-        return iid;
-    };
+    // Intern the "object_type" key before starting the packet, so that its definition, if new to
+    // this sequence, goes into the same packet's interned_data.
+    const bool intern_object_type = is_driver && !state.object_type_key_interned;
+    if (intern_object_type) state.object_type_key_interned = true;
     const bool is_binding =
         event.operation == VulkanMemoryEvent::OP_BIND || event.operation == VulkanMemoryEvent::OP_DESTROY_BOUND;
     const bool has_offset = is_binding && event.offset != 0;
-    const uint64_t cluster_key = intern("cluster");
-    const uint64_t cluster_value = intern(event.cluster != nullptr ? event.cluster : "unbound_memory");
-    const uint64_t tid_key = intern("tid");
-    const uint64_t offset_key = has_offset ? intern("offset") : 0;
-    const uint64_t object_type_key = is_driver ? intern("object_type") : 0;
 
     auto packet = ctx.NewTracePacket();
     packet->set_timestamp(timestamp);
@@ -151,13 +133,12 @@ void WriteVulkanMemoryEvent(VulkanMemoryTrackerDataSource::TraceContext& ctx, co
     } else {
         packet->set_sequence_flags(TracePacket::SEQ_NEEDS_INCREMENTAL_STATE);
     }
-    if (new_string_count > 0) {
+    if (intern_object_type) {
         auto* interned_data = packet->set_interned_data();
-        for (size_t i = 0; i < new_string_count; ++i) {
-            auto* interned_string = interned_data->add_vulkan_memory_keys();
-            interned_string->set_iid(new_strings[i].iid);
-            interned_string->set_str(reinterpret_cast<const uint8_t*>(new_strings[i].str.data()), new_strings[i].str.size());
-        }
+        auto* interned_string = interned_data->add_vulkan_memory_keys();
+        interned_string->set_iid(kObjectTypeKeyIid);
+        constexpr std::string_view kObjectType = "object_type";
+        interned_string->set_str(reinterpret_cast<const uint8_t*>(kObjectType.data()), kObjectType.size());
     }
 
     auto* memory_event = packet->set_vulkan_memory_event();
@@ -169,23 +150,25 @@ void WriteVulkanMemoryEvent(VulkanMemoryTrackerDataSource::TraceContext& ctx, co
     memory_event->set_device_memory(event.device_memory);
     memory_event->set_object_handle(event.object_handle);
     memory_event->set_memory_size(event.memory_size);
-
-    auto* cluster = memory_event->add_annotations();
-    cluster->set_key_iid(cluster_key);
-    cluster->set_string_iid(cluster_value);
     if (has_offset) {
-        auto* offset = memory_event->add_annotations();
-        offset->set_key_iid(offset_key);
-        offset->set_int_value(static_cast<int64_t>(event.offset));
+        memory_event->set_offset(event.offset);
     }
+    if (tls.tid > 0) {
+        memory_event->set_tid(static_cast<uint32_t>(tls.tid));
+    }
+    if (event.source == VulkanMemoryEvent::SOURCE_DEVICE_MEMORY && event.operation == VulkanMemoryEvent::OP_CREATE &&
+        event.memory_property_flags != 0) {
+        memory_event->set_memory_property_flags(event.memory_property_flags);
+    }
+    if (event.usage_flags.has_value()) {
+        memory_event->set_usage_flags(*event.usage_flags);
+    }
+
     if (is_driver) {
         auto* object_type = memory_event->add_annotations();
-        object_type->set_key_iid(object_type_key);
+        object_type->set_key_iid(kObjectTypeKeyIid);
         object_type->set_int_value(static_cast<int64_t>(event.object_type));
     }
-    auto* tid = memory_event->add_annotations();
-    tid->set_key_iid(tid_key);
-    tid->set_int_value(tls.tid);
 }
 
 }  // namespace

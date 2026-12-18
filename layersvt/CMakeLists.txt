@@ -46,7 +46,8 @@ else()
 endif()
 
 if (NOT MSVC)
-    set_source_files_properties(perfetto/perfetto.cc PROPERTIES COMPILE_OPTIONS "-Wno-deprecated-declarations")
+    # perfetto.cc is an external amalgamated SDK file; silence compiler warnings under -Werror.
+    set_source_files_properties(perfetto/perfetto.cc PROPERTIES COMPILE_OPTIONS "-w")
 endif()
 
 add_subdirectory(common)
@@ -315,7 +316,6 @@ foreach(layer ${TOOL_LAYERS})
         target_link_options(${layer} PRIVATE /DEF:${CMAKE_CURRENT_SOURCE_DIR}/${layer_dir}${layer}.def)
     elseif(MINGW)
         target_sources(${layer} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/${layer_dir}${layer}.def)
-        target_compile_definitions(${layer} PRIVATE uid_t=int)
     endif()
 
     if (APPLE)
