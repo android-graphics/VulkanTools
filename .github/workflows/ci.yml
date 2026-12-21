@@ -63,7 +63,8 @@ jobs:
         version: '6.9.3'
     - name: Clone repository
       uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-    - run: sudo apt-get -qq update && sudo apt-get install -y libwayland-dev xorg-dev
+    # mesa-vulkan-drivers provides lavapipe, the software Vulkan driver the layersvt tests run against.
+    - run: sudo apt-get -qq update && sudo apt-get install -y libwayland-dev xorg-dev mesa-vulkan-drivers
     - run: python3 -m pip install pyparsing
     - run: python3 scripts/github_ci_linux.py --config Debug --tests GitHubCI
     - run: python3 scripts/generate_source.py --verify external/Vulkan-Headers/registry

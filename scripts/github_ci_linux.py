@@ -72,10 +72,9 @@ def BuildVT(args):
     RunShellCmd(cmake_ver_cmd)
 
     print("Run CMake")
-    if args.tests == 'GitHubCI':
-        cmake_cmd = f'cmake -S . -B {VT_BUILD_DIR} -DUPDATE_DEPS_DIR={EXTERNAL_DIR} -DUPDATE_DEPS=ON -DBUILD_TESTS=ON -DRUN_ON_GITHUB=ON -DBUILD_WERROR=ON'
-    else:
-        cmake_cmd = f'cmake -S . -B {VT_BUILD_DIR} -DUPDATE_DEPS_DIR={EXTERNAL_DIR} -DUPDATE_DEPS=ON -DBUILD_TESTS=ON -DBUILD_WERROR=ON'
+    # The DeviceMemoryReport layer is off by default on Linux, so it is turned on here to build it and run its tests. The layersvt
+    # tests run on GitHub too (RUN_ON_GITHUB is left off), as they only need a Vulkan driver, such as lavapipe, and no GPU or display.
+    cmake_cmd = f'cmake -S . -B {VT_BUILD_DIR} -DUPDATE_DEPS_DIR={EXTERNAL_DIR} -DUPDATE_DEPS=ON -DBUILD_TESTS=ON -DBUILD_DEVICEMEMORYREPORT=ON -DBUILD_WERROR=ON'
     RunShellCmd(cmake_cmd)
 
     print("Build Vulkan Tools")
