@@ -80,9 +80,12 @@ uint64_t GetVulkanMemoryTraceTimeNs();
 /**
  * @brief Emits one VulkanMemoryEvent.
  *
- * Costs one relaxed atomic load when no vulkan.memory_tracker session is active (and no test hook
- * is installed). Must be called with the DeviceMemoryReport lock held, which orders live events
- * against the session-start replay.
+ * Costs two relaxed atomic loads when no matching vulkan.memory_tracker instance is live (for a
+ * live event) or set up (for a replayed event), and no test hook is installed. Otherwise the event
+ * is stamped and queued, and written to the trace later on the layer's emitter thread, which skips
+ * the sources an instance doesn't track, so the caller never waits for the tracing service. Must be
+ * called with the DeviceMemoryReport lock held, which orders live events against the session-start
+ * replay.
  *
  * @param event The event to emit.
  * @param instance_index kAllVulkanMemoryTrackerInstances for a live event, which goes to every
