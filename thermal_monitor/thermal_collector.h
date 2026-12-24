@@ -20,6 +20,8 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -28,8 +30,10 @@ namespace apa::thermal {
 // Must match the track event category and counter names that the Android Performance Analyzer trace
 // viewer reads.
 namespace ThermalConstants {
-// Perfetto track event category that the counters are written to.
+// Perfetto track event category that framework thermal status/headroom counters are written to.
 inline constexpr const char* kTrackEventCategory = "Thermals";
+// Perfetto track event category that fallback per-zone temperature counters are written to.
+inline constexpr const char* kZoneTrackEventCategory = "ThermalSensors";
 inline constexpr int kDefaultPollIntervalMs = 1000;
 // Polling faster than this would only collect NaNs from the ~1 Hz rate-limited headroom API.
 inline constexpr int kMinPollIntervalMs = kDefaultPollIntervalMs;
@@ -38,6 +42,11 @@ inline constexpr int kMaxForecastSeconds = 60;
 inline constexpr const char* kHeadroomCounter = "sherlock.thermal.headroom";
 inline constexpr const char* kHeadroomForecastCounter = "sherlock.thermal.headroom.forecast";
 inline constexpr const char* kStatusCounter = "sherlock.thermal.status";
+inline constexpr const char* kZoneCounterPrefix = "sherlock.thermal.zone.";
+// Physical bounds used to reject uninitialized sensor sentinels (e.g. -FLT_MAX / -274 C) and
+// non-temperature virtual channels (e.g. Pixel's USB-MINUS-CHARGING negative power delta).
+inline constexpr double kMinValidTemperatureCelsius = -273.15;
+inline constexpr double kMaxValidTemperatureCelsius = 1000.0;
 
 // Counter names for the thermal statuses that can carry a headroom threshold.
 inline constexpr const char* ThresholdCounterName(AThermalStatus status) {
@@ -60,8 +69,29 @@ inline constexpr const char* ThresholdCounterName(AThermalStatus status) {
 }
 }  // namespace ThermalConstants
 
-// Reads framework thermal signals (AThermal / PowerManager). Abstracted so ThermalCollector can be
-// unit tested without a device.
+// Single per-zone temperature reading in degrees Celsius.
+struct ThermalZoneReading {
+    std::string name;
+    double temperature_celsius = 0.0;
+
+    bool operator==(const ThermalZoneReading&) const = default;
+};
+
+// Returns |value| when finite and within plausible physical device temperature bounds
+// [kMinValidTemperatureCelsius, kMaxValidTemperatureCelsius], or nullopt otherwise.
+std::optional<double> SanitizeTemperatureCelsius(double value);
+
+// Parses `dumpsys thermalservice` output and extracts live per-zone temperatures in degrees
+// Celsius, ignoring sentinel and unpopulated values. Prefers "Current temperatures from HAL:";
+// only falls back to "Cached temperatures:" when the live HAL section is absent.
+std::vector<ThermalZoneReading> ParseDumpsysThermalServiceOutput(std::string_view output);
+
+// Reads `/sys/class/thermal/thermal_zone*` (`type` and millidegree `temp` files) under
+// |thermal_root| when accessible to the current user. Returns an empty vector on permission errors.
+std::vector<ThermalZoneReading> ReadSysfsThermalZones(const char* thermal_root = "/sys/class/thermal");
+
+// Reads framework thermal signals (AThermal / PowerManager) and per-zone temperatures. Abstracted
+// so ThermalCollector can be unit tested without a device.
 class ThermalSource {
    public:
     virtual ~ThermalSource() = default;
@@ -79,6 +109,9 @@ class ThermalSource {
     // Headroom at which each thermal status starts, or empty if the device or OS version cannot
     // report it.
     virtual std::map<AThermalStatus, float> ThermalHeadroomThresholds() = 0;
+
+    // Live per-zone temperatures in degrees Celsius, or empty if unavailable.
+    virtual std::vector<ThermalZoneReading> ThermalZones() { return {}; }
 };
 
 // Samples the framework's thermal state and emits it as trace counters.
@@ -94,12 +127,17 @@ class ThermalSource {
 class ThermalCollector {
    public:
     using Emitter = std::function<void(const char* counter, double value)>;
+    using ZoneEmitter = std::function<void(std::string_view counter, double value)>;
 
-    ThermalCollector(ThermalSource& source, Emitter emitter, int forecast_seconds = ThermalConstants::kDefaultForecastSeconds);
+    ThermalCollector(ThermalSource& source, Emitter emitter, int forecast_seconds = ThermalConstants::kDefaultForecastSeconds,
+                     ZoneEmitter zone_emitter = {});
 
     // Emits the current status and either the current or the forecast headroom. Call it once per
     // poll interval.
     void Sample();
+
+    // Emits current per-zone temperatures via zone_emitter_, prefixed with kZoneCounterPrefix.
+    void SampleZones() const;
 
     // Emits the device's headroom thresholds. Only reads state that is fixed at construction, so it
     // can be called from another thread than Sample(), as long as the emitter is thread-safe.
@@ -118,6 +156,7 @@ class ThermalCollector {
 
     ThermalSource& source_;
     const Emitter emitter_;
+    const ZoneEmitter zone_emitter_;
     const ThresholdList thresholds_;
     int forecast_seconds_;
     int tick_ = 0;
