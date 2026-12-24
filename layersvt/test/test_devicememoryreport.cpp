@@ -1081,7 +1081,7 @@ TEST_F(DeviceMemoryReportTests, VulkanMemoryTrackerDataSourceEncoding) {
         EXPECT_NE(event.tid, 0u);
     }
 
-    // The replay (on the tracing thread) shares one timestamp.
+    // The replay (queued on the tracing thread) shares one timestamp.
     EXPECT_EQ(events[0].source, Event::SOURCE_DEVICE_MEMORY);
     EXPECT_EQ(events[0].operation, Event::OP_CREATE);
     EXPECT_EQ(events[0].device_memory, 0xB001u);
@@ -1104,7 +1104,7 @@ TEST_F(DeviceMemoryReportTests, VulkanMemoryTrackerDataSourceEncoding) {
     EXPECT_TRUE(events[1].int_annotations.empty());
     EXPECT_EQ(events[1].timestamp, events[0].timestamp);
 
-    // Live events, from this thread.
+    // Live events, caused by this thread.
     const uint32_t tid = static_cast<uint32_t>(perfetto::base::GetThreadId());
     EXPECT_EQ(events[2].source, Event::SOURCE_DRIVER);
     EXPECT_EQ(events[2].operation, Event::OP_CREATE);
@@ -1129,11 +1129,11 @@ TEST_F(DeviceMemoryReportTests, VulkanMemoryTrackerDataSourceEncoding) {
 
     constexpr uint32_t kCleared = perfetto::protos::pbzero::TracePacket::SEQ_INCREMENTAL_STATE_CLEARED;
     constexpr uint32_t kNeeds = perfetto::protos::pbzero::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE;
-    // The first packet of each sequence (replay thread, this thread) resets the incremental state,
-    // and only the driver sequence interns a single key ("object_type").
+    // All events are written on the emitter thread's sequence: its first packet resets the
+    // incremental state, and the first driver event interns a single key ("object_type").
     EXPECT_EQ(events[0].sequence_flags, kCleared);
     EXPECT_EQ(events[1].sequence_flags, kNeeds);
-    EXPECT_EQ(events[2].sequence_flags, kCleared);
+    EXPECT_EQ(events[2].sequence_flags, kNeeds);
     EXPECT_EQ(events[3].sequence_flags, kNeeds);
     EXPECT_TRUE(events[0].new_interned_strings.empty());
     EXPECT_TRUE(events[1].new_interned_strings.empty());
@@ -1195,6 +1195,54 @@ TEST_F(DeviceMemoryReportTests, VulkanMemoryTrackerLiveEventsWaitForReplay) {
     const std::vector<std::pair<uint64_t, uint64_t>> expected_replay = {{0xB501, 4096}, {0xB502, 8192}};
     EXPECT_EQ(replayed, expected_replay);
     EXPECT_EQ(creates[3], std::make_pair(uint64_t{0xB503}, uint64_t{16384}));
+}
+
+TEST_F(DeviceMemoryReportTests, VulkanMemoryTrackerReplayLargerThanSharedMemory) {
+    TEST_DESCRIPTION("Test that a start replay too large for the shared memory buffer is written in full");
+
+    // Enough live allocations that the replay fills the shared memory buffer before the service reads
+    // it. Memory object IDs are the handle + 1, so the handles are spaced 2 apart.
+    constexpr size_t kAllocations = 10000;
+    for (size_t i = 0; i < kAllocations; ++i) AllocateAppMemory(0x100000 + 2 * i, 4096);
+
+    VulkanMemoryTrackerSession session(/*track_device_memory_usage=*/true, /*track_driver_memory_usage=*/true);
+    const std::vector<DecodedEvent> events = session.Stop();
+
+    // Every allocation is written exactly once.
+    std::vector<uint64_t> replayed;
+    for (const DecodedEvent& event : events) {
+        ASSERT_EQ(event.operation, Event::OP_CREATE);
+        replayed.push_back(event.device_memory);
+    }
+    std::sort(replayed.begin(), replayed.end());
+    std::vector<uint64_t> expected;
+    for (size_t i = 0; i < kAllocations; ++i) expected.push_back(0x100000 + 2 * i);
+    EXPECT_EQ(replayed, expected);
+}
+
+TEST_F(DeviceMemoryReportTests, VulkanMemoryTrackerEventsStayWithTheirSession) {
+    TEST_DESCRIPTION("Test that events queued for a session are written to it, not to a later session in the same slot");
+
+    std::vector<DecodedEvent> first_events;
+    {
+        VulkanMemoryTrackerSession session(/*track_device_memory_usage=*/true, /*track_driver_memory_usage=*/true);
+        AllocateAppMemory(0xB701, 4096);
+        first_events = session.Stop();
+    }
+    std::vector<DecodedEvent> second_events;
+    {
+        // Reuses the first session's instance slot, and replays 0xB701 at its start.
+        VulkanMemoryTrackerSession session(/*track_device_memory_usage=*/true, /*track_driver_memory_usage=*/true);
+        second_events = session.Stop();
+    }
+
+    ASSERT_EQ(first_events.size(), 1u);
+    EXPECT_EQ(first_events[0].operation, Event::OP_CREATE);
+    EXPECT_EQ(first_events[0].device_memory, 0xB701u);
+    ASSERT_EQ(second_events.size(), 1u);
+    EXPECT_EQ(second_events[0].operation, Event::OP_CREATE);
+    EXPECT_EQ(second_events[0].device_memory, 0xB701u);
+    EXPECT_GT(second_events[0].timestamp, first_events[0].timestamp);
 }
 
 TEST_F(DeviceMemoryReportTests, PlaceholderBindingsAreReplayed) {
